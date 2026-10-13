@@ -184,6 +184,18 @@ static inline void sys_put_be16(uint16_t val, uint8_t *dst)
     dst[0] = (uint8_t)(val >> 8);
     dst[1] = (uint8_t)(val & 0xFFU);
 }
+static inline uint32_t sys_get_be32(const uint8_t *src)
+{
+    return ((uint32_t)src[0] << 24) | ((uint32_t)src[1] << 16) |
+           ((uint32_t)src[2] << 8)  | (uint32_t)src[3];
+}
+static inline void sys_put_be32(uint32_t val, uint8_t *dst)
+{
+    dst[0] = (uint8_t)(val >> 24);
+    dst[1] = (uint8_t)(val >> 16);
+    dst[2] = (uint8_t)(val >> 8);
+    dst[3] = (uint8_t)(val & 0xFFU);
+}
 
 /* =========================================================================
  * CRC-16/ANSI (also called CRC-16/IBM, Modbus RTU CRC)
@@ -348,6 +360,54 @@ struct modbus_iface_param {
 };
 
 /* =========================================================================
+ * Modbus Protocol Constants & Function Codes (mirrors Zephyr upstream)
+ * ========================================================================= */
+
+#define MODBUS_FC01_COIL_RD            1U
+#define MODBUS_FC02_DI_RD              2U
+#define MODBUS_FC03_HOLDING_REG_RD     3U
+#define MODBUS_FC04_IN_REG_RD          4U
+#define MODBUS_FC05_COIL_WR            5U
+#define MODBUS_FC06_HOLDING_REG_WR     6U
+#define MODBUS_FC08_DIAGNOSTICS        8U
+#define MODBUS_FC15_COILS_WR           15U
+#define MODBUS_FC16_HOLDING_REGS_WR    16U
+
+#define MODBUS_FC08_SUBF_QUERY         0U
+#define MODBUS_FC08_SUBF_CLR_CTR       10U
+#define MODBUS_FC08_SUBF_BUS_MSG_CTR   11U
+#define MODBUS_FC08_SUBF_BUS_CRC_CTR   12U
+#define MODBUS_FC08_SUBF_BUS_EXCEPT_CTR 13U
+#define MODBUS_FC08_SUBF_SERVER_MSG_CTR 14U
+#define MODBUS_FC08_SUBF_SERVER_NO_RESP_CTR 15U
+
+#define MODBUS_COIL_OFF_CODE           0x0000U
+#define MODBUS_COIL_ON_CODE            0xFF00U
+
+#define MODBUS_EXC_NONE                0U
+#define MODBUS_EXC_ILLEGAL_FC          1U
+#define MODBUS_EXC_ILLEGAL_DATA_ADDR   2U
+#define MODBUS_EXC_ILLEGAL_DATA_VAL    3U
+#define MODBUS_EXC_SERVER_DEVICE_FAIL  4U
+#define MODBUS_EXC_ACK                 5U
+#define MODBUS_EXC_SERVER_BUSY         6U
+
+#define MODBUS_FP_EXTENSIONS_ADDR      UINT16_MAX
+
+/* =========================================================================
+ * Modbus Server User Callbacks
+ * ========================================================================= */
+
+struct modbus_user_callbacks {
+    int (*coil_rd)(uint16_t addr, bool *state);
+    int (*coil_wr)(uint16_t addr, bool state);
+    int (*discrete_input_rd)(uint16_t addr, bool *state);
+    int (*input_reg_rd)(uint16_t addr, uint16_t *reg);
+    int (*holding_reg_rd)(uint16_t addr, uint16_t *reg);
+    int (*holding_reg_wr)(uint16_t addr, uint16_t reg);
+};
+
+/* =========================================================================
  * modbus_context – top-level driver context
  * ========================================================================= */
 
@@ -358,14 +418,29 @@ struct modbus_context {
     /* Operating mode */
     uint8_t  mode;      /* MODBUS_MODE_RTU or MODBUS_MODE_ASCII            */
     bool     client;    /* true → client role; false → server role          */
+    uint8_t  unit_id;   /* Server unit address (1..247)                    */
+
+    /* User callbacks for server data points */
+    struct modbus_user_callbacks *mbs_user_cb;
 
     /* Received and transmit ADUs */
     struct modbus_adu rx_adu;
     struct modbus_adu tx_adu;
+    int               rx_adu_err;
+
+    /* Diagnostic counters */
+    uint16_t mbs_msg_ctr;
+    uint16_t mbs_crc_err_ctr;
+    uint16_t mbs_except_ctr;
+    uint16_t mbs_server_msg_ctr;
+    uint16_t mbs_noresp_ctr;
 
     /* Work item for deferred frame processing (no-op in fuzzing) */
     k_work server_work;
 };
+
+/* Forward declaration of the full server dispatcher */
+bool modbus_server_handler(struct modbus_context *ctx);
 
 /* =========================================================================
  * Miscellaneous helpers

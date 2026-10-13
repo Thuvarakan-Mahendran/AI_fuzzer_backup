@@ -30,6 +30,12 @@
 /* Local Zephyr compatibility shim */
 #include "include/zephyr_compat.h"
 
+/* AddressSanitizer options: disable leak detection for AFL++ persistent loop */
+const char *__asan_default_options(void)
+{
+    return "detect_leaks=0";
+}
+
 /* -------------------------------------------------------------------------
  * Public symbol from modbus_rtu.c (Mod 4.6 entry point)
  * ---------------------------------------------------------------------- */

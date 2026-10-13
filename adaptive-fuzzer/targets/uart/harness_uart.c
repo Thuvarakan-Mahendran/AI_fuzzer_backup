@@ -36,6 +36,12 @@
 
 #include "include/zephyr_compat.h"
 
+/* AddressSanitizer options: disable leak detection for AFL++ persistent loop */
+const char *__asan_default_options(void)
+{
+    return "detect_leaks=0";
+}
+
 /* -------------------------------------------------------------------------
  * Symbols from uart_async_rx.c (Mod 2.6 API)
  * ---------------------------------------------------------------------- */

@@ -138,14 +138,95 @@ static int modbus_rtu_rx_adu(struct modbus_context *ctx)
 }
 
 /* ===========================================================================
+ * Simulated server data points (Coils, Discrete Inputs, Registers)
+ * ========================================================================= */
+
+#define SERVER_STORAGE_SIZE  256U
+
+static bool     s_server_coils[SERVER_STORAGE_SIZE];
+static bool     s_server_di[SERVER_STORAGE_SIZE];
+static uint16_t s_server_hregs[SERVER_STORAGE_SIZE];
+static uint16_t s_server_inregs[SERVER_STORAGE_SIZE];
+
+static int server_coil_rd(uint16_t addr, bool *state)
+{
+    if (addr < SERVER_STORAGE_SIZE) {
+        *state = s_server_coils[addr];
+        return 0;
+    }
+    return -ENOTSUP;
+}
+
+static int server_coil_wr(uint16_t addr, bool state)
+{
+    if (addr < SERVER_STORAGE_SIZE) {
+        s_server_coils[addr] = state;
+        return 0;
+    }
+    return -ENOTSUP;
+}
+
+static int server_di_rd(uint16_t addr, bool *state)
+{
+    if (addr < SERVER_STORAGE_SIZE) {
+        *state = s_server_di[addr];
+        return 0;
+    }
+    return -ENOTSUP;
+}
+
+static int server_inreg_rd(uint16_t addr, uint16_t *reg)
+{
+    if (addr < SERVER_STORAGE_SIZE) {
+        *reg = s_server_inregs[addr];
+        return 0;
+    }
+    return -ENOTSUP;
+}
+
+static int server_hreg_rd(uint16_t addr, uint16_t *reg)
+{
+    if (addr < SERVER_STORAGE_SIZE) {
+        *reg = s_server_hregs[addr];
+        return 0;
+    }
+    return -ENOTSUP;
+}
+
+static int server_hreg_wr(uint16_t addr, uint16_t reg)
+{
+    if (addr < SERVER_STORAGE_SIZE) {
+        s_server_hregs[addr] = reg;
+        return 0;
+    }
+    return -ENOTSUP;
+}
+
+static struct modbus_user_callbacks g_server_cbs = {
+    .coil_rd           = server_coil_rd,
+    .coil_wr           = server_coil_wr,
+    .discrete_input_rd = server_di_rd,
+    .input_reg_rd      = server_inreg_rd,
+    .holding_reg_rd    = server_hreg_rd,
+    .holding_reg_wr    = server_hreg_wr,
+};
+
+static void init_server_storage(void)
+{
+    static bool initialized = false;
+    if (!initialized) {
+        for (uint16_t i = 0U; i < SERVER_STORAGE_SIZE; i++) {
+            s_server_coils[i]  = (i % 2U == 0U);
+            s_server_di[i]     = (i % 3U == 0U);
+            s_server_hregs[i]  = (uint16_t)(1000U + i);
+            s_server_inregs[i] = (uint16_t)(2000U + i);
+        }
+        initialized = true;
+    }
+}
+
+/* ===========================================================================
  * Protocol-level frame dispatch
- *
- * In the real Zephyr stack the server_work work-queue item calls
- * modbus_serial_rx_adu() which feeds into the full Modbus server/client
- * request-response engine.  For fuzzing we replicate that path:
- *   1. Parse the raw RTU ADU.
- *   2. Log the decoded function code for triage.
- *   3. Any future deeper dispatch (FC handler table) goes here.
  * ========================================================================= */
 
 static void dispatch_rx_adu(struct modbus_context *ctx)
@@ -162,26 +243,17 @@ static void dispatch_rx_adu(struct modbus_context *ctx)
             ctx->rx_adu.fc,
             ctx->rx_adu.length);
 
-    /*
-     * Extend here with a function-code dispatch table to exercise
-     * deeper server logic (register reads, coil writes, etc.).
-     */
+    /* Run full Zephyr Modbus server request-response engine */
+    bool replied = modbus_server_handler(ctx);
+
+    /* Table III: Enforce protocol invariants */
+    if (replied) {
+        __ASSERT_NO_MSG(ctx->tx_adu.length <= sizeof(ctx->tx_adu.data));
+    }
 }
 
 /* ===========================================================================
  * Mod 4.6 – Public harness entry point
- *
- * void modbus_rtu_fuzz_inject(const uint8_t *data, size_t len)
- *
- * Contract (per modbusprompt.md §4.6):
- *   1. Validates input pointer and length.
- *   2. Resets internal parser state and buffer pointers.
- *   3. Clamps input to MODBUS_MAX_FRAME_SIZE (first 256 bytes kept).
- *   4. Feeds accepted bytes byte-by-byte through the RTU ingestion path.
- *   5. Synchronously signals frame completion (Mod 4.3).
- *   6. Triggers the protocol parser / frame handler.
- *   7. Leaves the target ready for the next iteration.
- *   8. Does not retain any pointer into caller-owned input after return.
  * ========================================================================= */
 
 void modbus_rtu_fuzz_inject(const uint8_t *data, size_t len)
@@ -190,6 +262,9 @@ void modbus_rtu_fuzz_inject(const uint8_t *data, size_t len)
     if (data == NULL || len == 0U) {
         return;
     }
+
+    /* Initialize persistent server data tables on first call */
+    init_server_storage();
 
     /* Step 2 – Reset all context state so no values leak between iterations */
     memset(&g_serial_cfg, 0, sizeof(g_serial_cfg));
@@ -200,6 +275,8 @@ void modbus_rtu_fuzz_inject(const uint8_t *data, size_t len)
     g_ctx.cfg                 = &g_serial_cfg;
     g_ctx.mode                = MODBUS_MODE_RTU;
     g_ctx.client              = false;
+    g_ctx.unit_id             = 1U;
+    g_ctx.mbs_user_cb         = &g_server_cbs;
 
     /* Step 3 – Clamp: accept at most MODBUS_MAX_FRAME_SIZE bytes.
      * Choice: clamp to first 256 bytes.  Rationale: preserves maximal

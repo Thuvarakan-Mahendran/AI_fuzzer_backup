@@ -90,6 +90,7 @@ size_t   uart_async_rx_data_claim(struct uart_async_rx *rx_data,
                                    uint8_t **data, size_t length);
 bool     uart_async_rx_data_consume(struct uart_async_rx *rx_data,
                                      size_t length);
+static struct uart_async_rx_buf *get_buf(struct uart_async_rx *rx_data, uint8_t idx);
 
 /* ===========================================================================
  * Static configuration
@@ -239,85 +240,163 @@ void uart_mock_inject(const uint8_t *data, size_t len)
 /**
  * uart_mock_process – drive the async-rx receive path (Mod 2.1 / 2.5)
  *
- * Simulates the sequence of events a UART driver would generate:
- *
- *   For each sub-buffer available:
- *     a) Request a buffer  (uart_async_rx_buf_req)
- *     b) Fill it byte-by-byte from the FIFO
- *     c) Signal data ready (uart_async_rx_on_rdy)
- *     d) Signal release    (uart_async_rx_on_buf_rel)
- *
- * Then claims and consumes all pending data so buffers are returned.
- *
- * Bounded by UART_MAX_POLL_ITERS to ensure termination even on
- * malformed or adversarial inputs.
+ * Implements stream-driven asynchronous interleaving, framing events,
+ * and driver consistency assertions (basePaper §III-B & Table III):
+ *   - Normal bytes fill active sub-buffers up to sub_len.
+ *   - 0x00 triggers idle-line timeout (on_buf_rel).
+ *   - 0xFF triggers interleaved consumer polling (claim & consume).
+ *   - 0xFE triggers hardware burst injection with length checking.
+ *   - Table III: BufferOverflow and PollingMisalignment conditions checked.
  */
 void uart_mock_process(void)
 {
     uint32_t iter = 0U;
+    uint8_t *curr_buf = NULL;
+    uint8_t  curr_written = 0U;
+    const uint8_t sub_len = uart_async_rx_get_buf_len(&g_async_rx);
 
     /* ------------------------------------------------------------------ */
-    /* Phase 1: inject FIFO bytes into async-rx sub-buffers               */
+    /* Stream-driven asynchronous FIFO processing & consumer polling      */
     /* ------------------------------------------------------------------ */
     while (!fifo_empty(&g_fifo) && iter < UART_MAX_POLL_ITERS) {
         iter++;
-
-        /* Request the next free sub-buffer from the helper */
-        uint8_t *sub_buf = uart_async_rx_buf_req(&g_async_rx);
-        if (sub_buf == NULL) {
-            /* No free buffers – all are held by the helper or the user. */
-            LOG_WRN("uart_mock_process: no free sub-buffers, %u bytes dropped",
-                    (unsigned)g_fifo.count);
+        uint8_t byte = 0U;
+        if (!fifo_pop(&g_fifo, &byte)) {
             break;
         }
 
-        uint8_t sub_len = uart_async_rx_get_buf_len(&g_async_rx);
-        uint8_t written = 0U;
-
-        /* Fill the sub-buffer byte by byte from the FIFO (Mod 2.1) */
-        while (written < sub_len && !fifo_empty(&g_fifo)) {
-            uint8_t byte;
-            if (!fifo_pop(&g_fifo, &byte)) break;
-            sub_buf[written++] = byte;
+        /* --------------------------------------------------------------
+         * Event 1: 0x00 = Idle-line / Frame timeout (release active buf)
+         * -------------------------------------------------------------- */
+        if (byte == 0x00U) {
+            if (curr_buf != NULL && curr_written > 0U) {
+                uart_async_rx_on_rdy(&g_async_rx, curr_buf, curr_written);
+                uart_async_rx_on_buf_rel(&g_async_rx, curr_buf);
+                curr_buf = NULL;
+                curr_written = 0U;
+            }
+            continue;
         }
 
-        if (written == 0U) {
-            /*
-             * Nothing written.  The buffer was requested but no data
-             * arrived – signal a zero-length ready event so the helper
-             * can advance its internal state, then release.
-             */
-            uart_async_rx_on_rdy(&g_async_rx, sub_buf, 0U);
-            uart_async_rx_on_buf_rel(&g_async_rx, sub_buf);
-            break;
+        /* --------------------------------------------------------------
+         * Event 2: 0xFF = Asynchronous consumer polling event
+         * -------------------------------------------------------------- */
+        if (byte == 0xFFU) {
+            /* Flush any pending writes to the current buffer */
+            if (curr_buf != NULL && curr_written > 0U) {
+                uart_async_rx_on_rdy(&g_async_rx, curr_buf, curr_written);
+                curr_written = 0U;
+            }
+
+            uint8_t *claimed_data = NULL;
+            size_t available = uart_async_rx_data_claim(&g_async_rx, &claimed_data, (size_t)sub_len);
+            if (available > 0U && claimed_data != NULL) {
+                /* Validate consumer read index alignment (Table III: PollingMisalignment) */
+                struct uart_async_rx_buf *buf = get_buf(&g_async_rx, g_async_rx.rd_buf_idx);
+                if (g_async_rx.rd_idx > buf->wr_idx) {
+                    LOG_ERR("UART Driver Polling Misalignment: rd_idx %u > wr_idx %u",
+                            g_async_rx.rd_idx, buf->wr_idx);
+                    volatile uint8_t *fault = (volatile uint8_t *)NULL;
+                    *fault = 0xFF; /* SIGSEGV(11) */
+                }
+
+                g_total_claimed += available;
+                uart_async_rx_data_consume(&g_async_rx, available);
+            }
+            continue;
         }
 
-        /* Notify the helper that 'written' bytes are ready (UART_RX_RDY) */
-        uart_async_rx_on_rdy(&g_async_rx, sub_buf, written);
+        /* --------------------------------------------------------------
+         * Event 3: 0xFE = Hardware burst injection
+         * -------------------------------------------------------------- */
+        if (byte == 0xFEU && !fifo_empty(&g_fifo)) {
+            uint8_t burst_len = 0U;
+            fifo_pop(&g_fifo, &burst_len);
 
-        /* Signal that the driver has released the buffer (UART_RX_BUF_RELEASED) */
-        uart_async_rx_on_buf_rel(&g_async_rx, sub_buf);
+            if (curr_buf == NULL) {
+                curr_buf = uart_async_rx_buf_req(&g_async_rx);
+                curr_written = 0U;
+            }
+
+            if (curr_buf != NULL) {
+                /* Check for buffer overflow condition (Table III: BufferOverflow) */
+                if ((size_t)curr_written + (size_t)burst_len > (size_t)sub_len) {
+                    LOG_ERR("UART Driver Buffer Overflow: %u + %u > %u",
+                            curr_written, burst_len, sub_len);
+                    volatile uint8_t *fault = (volatile uint8_t *)NULL;
+                    *fault = 0xFF; /* SIGSEGV(11) */
+                }
+
+                /* Copy burst payload from FIFO */
+                for (uint8_t b = 0U; b < burst_len && !fifo_empty(&g_fifo); b++) {
+                    uint8_t pbyte;
+                    fifo_pop(&g_fifo, &pbyte);
+                    curr_buf[curr_written++] = pbyte;
+                }
+
+                uart_async_rx_on_rdy(&g_async_rx, curr_buf, curr_written);
+                uart_async_rx_on_buf_rel(&g_async_rx, curr_buf);
+                curr_buf = NULL;
+                curr_written = 0U;
+            }
+            continue;
+        }
+
+        /* --------------------------------------------------------------
+         * Event 4: Normal sequential data byte
+         * -------------------------------------------------------------- */
+        if (curr_buf == NULL) {
+            curr_buf = uart_async_rx_buf_req(&g_async_rx);
+            curr_written = 0U;
+            if (curr_buf == NULL) {
+                /* Slab starvation – all sub-buffers occupied */
+                LOG_WRN("uart_mock_process: no free sub-buffers, %u bytes dropped",
+                        (unsigned)g_fifo.count);
+                break;
+            }
+        }
+
+        curr_buf[curr_written++] = byte;
+
+        /* If sub-buffer is completely full, commit and release */
+        if (curr_written >= sub_len) {
+            uart_async_rx_on_rdy(&g_async_rx, curr_buf, curr_written);
+            uart_async_rx_on_buf_rel(&g_async_rx, curr_buf);
+            curr_buf = NULL;
+            curr_written = 0U;
+        }
+    }
+
+    /* Flush any uncommitted trailing bytes */
+    if (curr_buf != NULL) {
+        uart_async_rx_on_rdy(&g_async_rx, curr_buf, curr_written);
+        uart_async_rx_on_buf_rel(&g_async_rx, curr_buf);
+        curr_buf = NULL;
+        curr_written = 0U;
     }
 
     /* ------------------------------------------------------------------ */
-    /* Phase 2: claim and consume all pending data (bounded)              */
+    /* Drain Phase: claim and consume all remaining pending bytes         */
     /* ------------------------------------------------------------------ */
     iter = 0U;
     while (g_async_rx.pending_bytes > 0 && iter < UART_MAX_POLL_ITERS) {
         iter++;
-
         uint8_t *claimed_data = NULL;
-        size_t   available    = uart_async_rx_data_claim(
-                                    &g_async_rx, &claimed_data,
-                                    (size_t)UART_SUB_BUF_DATA_LEN);
+        size_t available = uart_async_rx_data_claim(&g_async_rx, &claimed_data, (size_t)sub_len);
         if (available == 0U || claimed_data == NULL) {
             break;
         }
 
-        g_total_claimed += available;
+        struct uart_async_rx_buf *buf = get_buf(&g_async_rx, g_async_rx.rd_buf_idx);
+        if (g_async_rx.rd_idx > buf->wr_idx) {
+            LOG_ERR("UART Driver Polling Misalignment: rd_idx %u > wr_idx %u",
+                    g_async_rx.rd_idx, buf->wr_idx);
+            volatile uint8_t *fault = (volatile uint8_t *)NULL;
+            *fault = 0xFF; /* SIGSEGV(11) */
+        }
 
-        bool has_free = uart_async_rx_data_consume(&g_async_rx, available);
-        (void)has_free;
+        g_total_claimed += available;
+        uart_async_rx_data_consume(&g_async_rx, available);
     }
 }
 

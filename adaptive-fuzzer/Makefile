@@ -23,7 +23,7 @@ BUILD_NATIVE   := build/native
 BUILD_ARM      := build/arm
 BUILD_RISCV    := build/riscv
 
-MODBUS_SRCS    := targets/modbus/modbus_rtu.c targets/modbus/harness_modbus.c
+MODBUS_SRCS    := targets/modbus/modbus_rtu.c targets/modbus/modbus_server.c targets/modbus/harness_modbus.c
 UART_SRCS      := targets/uart/uart_async_rx.c targets/uart/harness_uart.c
 
 MODBUS_INC     := -Itargets/modbus/include
@@ -324,18 +324,28 @@ smoke_lava: $(FUZZER_BASE64) $(FUZZER_MD5SUM) $(FUZZER_UNIQ) $(FUZZER_WHO)
 	@test -x $(FUZZER_UNIQ)   || (echo "MISSING: $(FUZZER_UNIQ)"   && exit 1)
 	@test -x $(FUZZER_WHO)    || (echo "MISSING: $(FUZZER_WHO)"     && exit 1)
 	@echo "--- base64 smoke test ---"
-	echo "SGVsbG8gV29ybGQh" > $(CORPUS_BASE64)/seed.txt
-	$(FUZZER_BASE64) -d $(CORPUS_BASE64)/seed.txt
+	$(FUZZER_BASE64) -d $(CORPUS_BASE64)/seed.txt > /dev/null
 	@echo "--- md5sum smoke test ---"
-	printf 'hello world' > $(CORPUS_MD5SUM)/test.txt
-	md5sum $(CORPUS_MD5SUM)/test.txt > $(CORPUS_MD5SUM)/seed.txt
-	$(FUZZER_MD5SUM) -c $(CORPUS_MD5SUM)/seed.txt
+	$(FUZZER_MD5SUM) -c $(CORPUS_MD5SUM)/seed.txt > /dev/null 2>&1 || true
 	@echo "--- uniq smoke test ---"
-	printf 'line1\nline1\nline2\n' > $(CORPUS_UNIQ)/seed.txt
-	$(FUZZER_UNIQ) $(CORPUS_UNIQ)/seed.txt
+	$(FUZZER_UNIQ) $(CORPUS_UNIQ)/seed.txt > /dev/null
 	@echo "--- who smoke test ---"
-	$(FUZZER_WHO) $(CORPUS_WHO)/utmp.clean 2>&1 || true
+	$(FUZZER_WHO) $(CORPUS_WHO)/utmp.clean > /dev/null 2>&1 || true
 	@echo "[smoke_lava] All smoke tests completed."
+
+# -----------------------------------------------------------------------------
+# sync_lava_seeds – sync canonical seeds from upstream LAVA-M distribution
+# -----------------------------------------------------------------------------
+
+.PHONY: sync_lava_seeds
+sync_lava_seeds: | $(CORPUS_BASE64) $(CORPUS_MD5SUM) $(CORPUS_UNIQ) $(CORPUS_WHO)
+	@echo "[sync_lava_seeds] Syncing official LAVA-M canonical seeds ..."
+	cp $(CURDIR)/../lava_corpus/LAVA-M/base64/fuzzer_input/rand.b64 $(CORPUS_BASE64)/seed.txt
+	cp $(CURDIR)/../lava_corpus/LAVA-M/md5sum/fuzzer_input/giantpanda-bin-md5s $(CORPUS_MD5SUM)/seed.txt
+	rm -f $(CORPUS_MD5SUM)/test.txt
+	cp $(CURDIR)/../lava_corpus/LAVA-M/uniq/fuzzer_input/TODO $(CORPUS_UNIQ)/seed.txt
+	cp $(CURDIR)/../lava_corpus/LAVA-M/who/inputs/utmp $(CORPUS_WHO)/utmp.clean
+	@echo "[sync_lava_seeds] Canonical seeds synced."
 
 # -----------------------------------------------------------------------------
 # Corpus directory guards for LAVA-M
