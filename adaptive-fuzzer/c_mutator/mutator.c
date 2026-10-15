@@ -59,7 +59,7 @@ static void replenish_action_queue(mutator_state_t *state)
         memset(&dl_rew, 0, sizeof(dl_rew));
         dl_rew.type        = MSG_DL_REWARD;
         dl_rew.seed_id     = state->agg.prev_entry;
-        dl_rew.delta_edges = 0;
+        dl_rew.delta_edges = state->agg.last_delta_cov;
         dl_rew.found_crash = (snap.saved_crashes > state->agg.prev_crashes) ? 1 : 0;
         dl_rew.total_execs = (uint32_t)state->agg.total_execs;
         ipc_client_send_dl_reward(state->dl_ipc, &dl_rew);

@@ -1,0 +1,10 @@
+[ppo_daemon 00:17:34] INFO: Online training enabled with background worker.
+[ppo_daemon 00:17:34] INFO: PyTorch policy network warmed up.
+[ppo_daemon 00:17:34] INFO: IPCServer listening on /tmp/afl_ai_bridge.sock
+[ppo_daemon 00:17:34] INFO: PPO Learning Daemon ready on /tmp/afl_ai_bridge.sock
+[ppo_daemon 00:17:35] INFO: AFL++ instance connected.
+[ppo_daemon 00:17:37] INFO: Background PPO update completed in 445.0 ms | Loss: 0.0000 | Entropy: 2.6296
+[ppo_daemon 00:17:38] INFO: Background PPO update completed in 155.1 ms | Loss: 0.0000 | Entropy: 2.6291
+[ppo_daemon 00:17:39] INFO: Session closed. Handled 322 mutation batches and 0 seed queries.
+[ppo_daemon 00:17:39] INFO: Received signal 15, shutting down cleanly...
+[ppo_daemon 00:17:39] INFO: IPCServer closed.

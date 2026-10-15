@@ -55,6 +55,7 @@ typedef struct {
     uint32_t prev_entry;                    /* Queue index at last snapshot  */
     float    history[HISTORY_DIM];          /* Decaying operator history     */
     uint64_t total_execs;                   /* Monotonic execution counter   */
+    uint32_t last_delta_cov;                /* Coverage delta from last step */
 } aggregator_t;
 
 /* -------------------------------------------------------------------------

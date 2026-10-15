@@ -88,6 +88,7 @@ float agg_compute_reward(aggregator_t *agg, const afl_snapshot_t *snap)
     }
 
     agg->total_execs++;
+    agg->last_delta_cov = delta_cov;
 
     /* Log-normalize to guard against reward growth as coverage saturates */
     float norm_cov = (float)delta_cov
