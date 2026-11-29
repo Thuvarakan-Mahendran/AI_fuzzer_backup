@@ -31,7 +31,7 @@ MSG_TRACE_SUBMIT = 0x05
 MSG_TRACE_SCORE  = 0x06
 MSG_DL_REWARD    = 0x07
 
-MUT_BATCH_MAX   = 32
+MUT_BATCH_MAX   = 1
 TRACE_STEPS_MAX = 512
 TRACE_PATH_MAX  = 256
 TOTAL_OPERATORS = 14
@@ -40,8 +40,8 @@ TOTAL_OPERATORS = 14
 MUT_REQ_FMT   = "<B f 16s 64f B"
 MUT_REQ_SIZE  = struct.calcsize(MUT_REQ_FMT)   # 278 bytes
 
-MUT_RESP_FMT  = "<B B " + "H" * MUT_BATCH_MAX
-MUT_RESP_SIZE = struct.calcsize(MUT_RESP_FMT)  # 66 bytes
+MUT_RESP_FMT  = "<B H"
+MUT_RESP_SIZE = struct.calcsize(MUT_RESP_FMT)  # 3 bytes
 
 SEED_QUERY_HEADER_FMT  = "<B I I"
 SEED_QUERY_HEADER_SIZE = struct.calcsize(SEED_QUERY_HEADER_FMT) # 9 bytes
@@ -90,13 +90,21 @@ def unpack_mut_req(data: bytes) -> Dict[str, Any]:
     }
 
 
-def pack_mut_resp(action_ids: Sequence[int], count: Optional[int] = None) -> bytes:
-    """Pack scheduled operator IDs into a 66-byte MSG_MUT_RESP datagram."""
-    n = len(action_ids) if count is None else count
-    n = min(n, MUT_BATCH_MAX)
+def pack_mut_resp(action: int | Sequence[int], count: Optional[int] = None) -> bytes:
+    """Pack single scheduled operator ID into a 3-byte MSG_MUT_RESP datagram."""
+    if isinstance(action, (list, tuple)):
+        act = int(action[0]) if len(action) > 0 else 0
+    else:
+        act = int(action)
+    return struct.pack(MUT_RESP_FMT, MSG_MUT_RESP, act)
 
-    padded_actions = list(action_ids[:n]) + [0] * (MUT_BATCH_MAX - n)
-    return struct.pack(MUT_RESP_FMT, MSG_MUT_RESP, n, *padded_actions)
+
+def unpack_mut_resp(data: bytes) -> Dict[str, Any]:
+    """Unpack 3-byte MSG_MUT_RESP datagram."""
+    if len(data) < MUT_RESP_SIZE:
+        raise ValueError(f"Payload too short for MSG_MUT_RESP: {len(data)} < {MUT_RESP_SIZE}")
+    msg_type, action = struct.unpack_from(MUT_RESP_FMT, data)
+    return {"msg_type": msg_type, "action": action}
 
 
 def unpack_seed_query(data: bytes) -> Dict[str, Any]:

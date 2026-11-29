@@ -120,8 +120,8 @@ def handle_client(
     agent: PPOAgent,
     config: PPOConfig,
     trainer: Optional[BackgroundTrainer],
-    batch_size: int,
     verbose: bool,
+    batch_size: int = 1,
 ) -> None:
     """Handle client session with immediate response delivery and deferred learning."""
     n_mut_reqs = 0
@@ -158,18 +158,11 @@ def handle_client(
                 # 1. Decode current 192-D state
                 state = decode_192d_state(req["coverage_vec"], req["history_vec"], config.ACTION_DIM)
 
-                # 2. Select actions immediately
-                # Primary action from current policy
-                primary_action, log_prob, value = agent.select_action(state, deterministic=False)
-
-                # Fill batch of K operations (primary action + additional policy samples)
-                actions = [primary_action]
-                for _ in range(batch_size - 1):
-                    extra_act, _, _ = agent.select_action(state, deterministic=False)
-                    actions.append(extra_act)
+                # 2. Select single mutation action from current policy (Algorithm 1)
+                action, log_prob, value = agent.select_action(state, deterministic=False)
 
                 # 3. Transmit MSG_MUT_RESP immediately (< 1 ms latency)
-                resp = pack_mut_resp(actions, count=batch_size)
+                resp = pack_mut_resp(action)
                 conn.send(resp)
 
                 # 4. Record transition into RolloutBuffer for training
@@ -190,7 +183,7 @@ def handle_client(
 
                 # Update state tracking
                 last_state = state
-                last_action = primary_action
+                last_action = action
                 last_log_prob = log_prob
                 last_value = value
 
@@ -206,7 +199,7 @@ def handle_client(
     finally:
         conn.close()
         logger.info(
-            "Session closed. Handled %d mutation batches and %d seed queries.",
+            "Session closed. Handled %d mutation requests and %d seed queries.",
             n_mut_reqs, n_seed_queries
         )
 
@@ -214,7 +207,7 @@ def handle_client(
 def main() -> None:
     parser = argparse.ArgumentParser(description="PPO Scheduler Daemon for AFL++ Custom Mutator")
     parser.add_argument("--sock", default=DEFAULT_SOCKET_PATH, help="UNIX domain socket path")
-    parser.add_argument("--batch-size", type=int, default=8, help="Operator batch size per IPC response")
+    parser.add_argument("--batch-size", type=int, default=1, help=argparse.SUPPRESS)  # Deprecated: single-step PPO (Algorithm 1)
     parser.add_argument("--checkpoint", type=str, default="", help="Path to model checkpoint to load/save")
     parser.add_argument("--no-train", action="store_true", help="Inference only mode (disable online training)")
     parser.add_argument("-v", "--verbose", action="store_true", help="Verbose debug logging")
@@ -270,8 +263,7 @@ def main() -> None:
         if client_res is None:
             continue
         conn, addr = client_res
-        logger.info("AFL++ instance connected.")
-        handle_client(conn, agent, config, trainer, args.batch_size, args.verbose)
+        handle_client(conn, agent, config, trainer, args.verbose)
 
 
 if __name__ == "__main__":

@@ -112,20 +112,36 @@ class DLConfig:
     # -----------------------------------------------------------------------
     # Seed ranking / acceptance
     # -----------------------------------------------------------------------
+    USE_CONTINUOUS_ENERGY: bool = True
+    """When True, continuous energy scaling is used (DL-5 Option A) where all seeds
+    are accepted (verdict=1) and mutation energy is scaled continuously via
+    compute_energy_scale() in [0.2, 4.0]. When False, probabilistic acceptance
+    (DL-5 Option B) is used with a guaranteed minimum exploration floor."""
+
     ACCEPT_PERCENTILE: float = 50.0
     """Seeds with Q-value above this percentile of all cached Q-values
-    are accepted (accept=1); others are skipped (accept=0).
+    are accepted (accept=1) when thresholding/probabilistic mode is used.
     Implementation choice. 50.0 = top half."""
 
+    CACHE_TTL_SECONDS: float = 30.0
+    """Time-to-live in seconds for cached Q-values (DL-11).
+    Ensures stale inference scores expire even if target sync has not occurred."""
+
+    CACHE_MAX_STEPS: int = 100
+    """Maximum gradient step staleness for cached Q-values (DL-11).
+    Forces re-scoring if the online network has taken more than N gradient steps."""
+
     EPSILON_START: float = 0.1
-    """Initial ε for ε-greedy exploration: with probability ε, a random
-    seed is selected instead of the highest-Q seed. Implementation choice."""
+    """Initial ε for ε-greedy exploration when discrete/thresholding mode is used.
+    Under continuous energy scheduling (USE_CONTINUOUS_ENERGY=True), exploration is
+    guaranteed by the 0.2x continuous energy floor."""
 
     EPSILON_MIN: float = 0.01
     """Minimum ε after decay. Implementation choice."""
 
     EPSILON_DECAY: float = 0.9995
-    """Multiplicative ε decay applied per episode. Implementation choice."""
+    """Multiplicative ε decay applied per queue cycle / episode horizon (DL-12).
+    Decoupled from GPU gradient update frequency to avoid the 54-second collapse."""
 
     # -----------------------------------------------------------------------
     # IPC / Communication
@@ -212,6 +228,16 @@ class DLConfig:
         if not (0.0 <= self.EPSILON_MIN <= self.EPSILON_START):
             raise ValueError(
                 f"EPSILON_MIN must be in [0, EPSILON_START], got {self.EPSILON_MIN}"
+            )
+
+        if self.CACHE_TTL_SECONDS <= 0:
+            raise ValueError(
+                f"CACHE_TTL_SECONDS must be > 0, got {self.CACHE_TTL_SECONDS}"
+            )
+
+        if self.CACHE_MAX_STEPS < 1:
+            raise ValueError(
+                f"CACHE_MAX_STEPS must be >= 1, got {self.CACHE_MAX_STEPS}"
             )
 
     def resolve_device(self) -> str:

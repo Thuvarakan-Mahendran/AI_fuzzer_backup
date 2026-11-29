@@ -70,9 +70,9 @@ def handle_client(conn, verbose: bool, benchmark: bool) -> None:
                     except Exception as e:
                         logger.error("Failed to unpack mut_req: %s", e)
 
-                # Return 8 random actions
-                action_ids = [random.randrange(TOTAL_OPERATORS) for _ in range(8)]
-                resp = pack_mut_resp(action_ids, count=8)
+                # Return single random action
+                action = random.randrange(TOTAL_OPERATORS)
+                resp = pack_mut_resp(action)
                 conn.send(resp)
 
             elif msg_type == MSG_SEED_QUERY:

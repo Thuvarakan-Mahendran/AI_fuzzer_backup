@@ -21,7 +21,7 @@ flowchart TB
     end
 
     subgraph IPC_Subsystem ["Kernel Transport (ipc_bridge)"]
-        Client <==>|"MSG_MUT_REQ (278B)\nMSG_MUT_RESP (66B)"| Sock[("/tmp/afl_ai_bridge.sock\nSOCK_SEQPACKET")]
+        Client <==>|"MSG_MUT_REQ (278B)\nMSG_MUT_RESP (3B)"| Sock[("/tmp/afl_ai_bridge.sock\nSOCK_SEQPACKET")]
         Client <==>|"MSG_SEED_QUERY (2057B)\nMSG_SEED_VERD (6B)"| Sock
     end
 
@@ -34,7 +34,7 @@ flowchart TB
             StateVec --> Preproc["StatePreprocessor (Welford Norm)"]
             Preproc --> ActorNet["Actor Network (MLP)"]
             Preproc --> CriticNet["Critic Network (MLP)"]
-            ActorNet --> ActionSample["Sample Action Batch (K=8)"]
+            ActorNet --> ActionSample["Sample Action a_t ~ π_θ(s_t)"]
             CriticNet --> ValueEst["Baseline Value V(s_t)"]
             ActionSample --> Resp["Pack MSG_MUT_RESP"]
             Resp --> Server
@@ -202,17 +202,23 @@ In native fuzzing loops:
 5. The Aggregator diffs the *current* bitmap against the *previous baseline*, computing the yield of action $a_{t-1}$.
 6. Therefore, the reward observed at time $t$ is strictly $R_{t-1}$.
 
-### 4.3 64-Bit Fast Bitmap Diffing
-AFL++ bitmaps are 65,536 bytes ($2^{16}$ edges). To prevent fuzzing stalls, [`aggregator.c`](file:///home/captainalan2/Research/adaptive-fuzzer/c_mutator/aggregator.c#L76-L88) casts the memory to `uint64_t*` (8,192 words) and executes hardware-accelerated popcount:
+### 4.3 64-Bit Fast Bitmap Diffing Against Cumulative Global Coverage (REW-2)
+AFL++ bitmaps are 65,536 bytes ($2^{16}$ edges). To prevent fuzzing stalls while accurately tracking true campaign-wide coverage novelty, [`aggregator.c`](file:///home/captainalan2/Research/adaptive-fuzzer/c_mutator/aggregator.c#L76-L95) diffs the current execution bitmap against `agg->global_bitmap` (running bitwise OR of all edges seen in the campaign) using 8,192 64-bit hardware-accelerated popcount words:
 ```c
-const uint64_t *cur64  = (const uint64_t *)snap->trace_bits;
-const uint64_t *prev64 = (const uint64_t *)agg->prev_bitmap;
+uint64_t *global64    = (uint64_t *)agg->global_bitmap;
+const uint64_t *cur64 = (const uint64_t *)snap->trace_bits;
 for (size_t i = 0; i < 8192; i++) {
-    uint64_t novel = cur64[i] & (~prev64[i]);
-    if (novel)
+    uint64_t cur_word = cur64[i];
+    if (!cur_word)
+        continue;
+    uint64_t novel = cur_word & (~global64[i]);
+    if (novel) {
         delta_cov += (uint32_t)__builtin_popcountll(novel);
+        global64[i] |= novel; /* Incorporate newly discovered global edges */
+    }
 }
 ```
+This guarantees that alternating between known paths produces strictly $\Delta_{\text{cov}} = 0$, and rewards only genuine new branch discovery. Baseline counters (`prev_crashes`, `prev_entry`) are evaluated before overwrite (REW-4), ensuring proper `queue_cur_changed` signaling for PPO episode boundaries.
 
 ---
 
@@ -233,11 +239,11 @@ Action:       Collect only                 Collect only    Submit to Trainer -> 
 ```
 
 #### Transition Accumulation Dynamics
-- In `c_mutator`, each `MSG_MUT_REQ` asks for a batch of `MUTATOR_BATCH_SIZE = 8` operators.
-- Each `MSG_MUT_REQ` packet contains **one** deferred reward $R_{t-1}$ and **one** 192-D state snapshot $s_t$.
-- Consequently, **1 IPC request = 1 transition** recorded in `RolloutBuffer`:
+- In `c_mutator`, each `MSG_MUT_REQ` asks for exactly **one** operator action $a_t \sim \pi_\theta(s_t)$, strictly matching Algorithm 1 in the base paper.
+- Each `MSG_MUT_REQ` packet contains **one** deferred reward $R_{t-1}$ (reflecting the exact branch novelty of execution $t-1$) and **one** 192-D state snapshot $s_t$.
+- Consequently, **1 IPC request = 1 execution = 1 transition** recorded in `RolloutBuffer`:
   $$\tau_t = \left(s_{t-1}, a_{t-1}, R_{t-1}, s_t, V(s_{t-1}), \log \pi(a_{t-1} | s_{t-1}), d_t\right)$$
-- An update occurs once every **128 IPC mutation requests** (equivalent to $128 \times 8 = 1,024$ fuzzing testcase executions under batch size 8).
+- An update occurs once every **$N = 128$ fuzzing testcase executions** (equivalent to 128 transitions accumulated in `RolloutBuffer`).
 
 ### 5.2 Generalized Advantage Estimation (GAE) Step
 When `RolloutBuffer.compute_returns_and_advantages()` runs ([`buffer.py#L95-L145`](file:///home/captainalan2/Research/ppo_scheduler/buffer.py#L95-L145)):
@@ -279,8 +285,8 @@ To prevent AFL++ forkservers from hitting the 100 ms `SO_RCVTIMEO` threshold dur
 
 1. **Inference Thread (Main Socket Loop):**
    - Receives `MSG_MUT_REQ`.
-   - Preprocesses $s_t$, computes actor forward pass (`select_action`), generates 8 operator IDs.
-   - Transmits `MSG_MUT_RESP` back over `SOCK_SEQPACKET` immediately ($< 1$ ms latency).
+   - Preprocesses $s_t$, computes actor forward pass (`select_action`), samples single operator ID $a_t$.
+   - Transmits 3-byte `MSG_MUT_RESP` back over `SOCK_SEQPACKET` immediately ($< 1$ ms latency).
 2. **`BackgroundTrainer` Thread ([`ppo_daemon.py#L48-L88`](file:///home/captainalan2/Research/ppo_scheduler/ppo_daemon.py#L48-L88)):**
    - Holds an internal thread-safe `queue.Queue(maxsize=4)`.
    - When the 128-step buffer is full, `trainer.submit(buffer)` hands off the buffer to the worker thread.
@@ -306,7 +312,7 @@ AFL++ generates two distinct messages over the IPC bridge:
                  |                                               |
                  v                                               v
         [MSG_MUT_REQ (0x01)]                           [MSG_SEED_QUERY (0x03)]
-    - Frequency: Every batch (8 fuzzes)            - Frequency: Every queue seed switch
+    - Frequency: Every execution (1:1 per mutation) - Frequency: Every queue seed switch
     - Payload: 192-D PPO state (coverage fold      - Payload: Seed ID + 512 trace steps
       + history decay + telemetry)                   (edge_id, hit_count_bin, fault_flags)
     - Consumer: PPO Mutation Scheduler             - Consumer: Secondary Module (Seed Scorer)
@@ -325,9 +331,8 @@ sequenceDiagram
 
     Note over AFL,Bridge: Fuzzing Steps t = 1 to 127
     AFL->>Bridge: MSG_MUT_REQ (state s_t, reward R_(t-1))
-    Bridge->>PPO: Infer actions
-    PPO-->>Bridge: Operator batch [op_0..op_7]
-    Bridge-->>AFL: MSG_MUT_RESP (< 1 ms)
+    PPO-->>Bridge: Selected operator action a_t
+    Bridge-->>AFL: MSG_MUT_RESP (3-byte datagram)
     Bridge->>Sync: Record PPO transition (s_t, a_t, R_(t-1))
     
     opt Seed Queue Advance
@@ -402,8 +407,7 @@ COVERAGE_WINDOW  = 100      # Window length for rolling coverage calculation
 #define AFL_BITMAP_BYTES    65536    // 64 KB AFL++ coverage map
 #define HISTORY_DIM         64       // Contiguous float slots
 #define HISTORY_DECAY       0.95f    // Exponential moving average decay
-#define MUT_BATCH_MAX       32       // Maximum actions per response
-#define MUTATOR_BATCH_SIZE  8        // Actions requested per fuzzing batch
+#define TOTAL_OPERATORS     14       // 14 custom mutation operators
 #define TRACE_STEPS_MAX     512      // Max execution trace steps per seed
 ```
 
@@ -424,4 +428,4 @@ COVERAGE_WINDOW  = 100      # Window length for rolling coverage calculation
 | **Fast Bitmap Popcount Diff** | [`aggregator.c`](file:///home/captainalan2/Research/adaptive-fuzzer/c_mutator/aggregator.c) | `agg_compute_reward()` | L71–L117 |
 | **128-Bit Bitmap Projection** | [`aggregator.c`](file:///home/captainalan2/Research/adaptive-fuzzer/c_mutator/aggregator.c) | `agg_fold_bitmap()` | L43–L57 |
 | **Decaying History Update** | [`aggregator.c`](file:///home/captainalan2/Research/adaptive-fuzzer/c_mutator/aggregator.c) | `agg_update_history()` | L126–L134 |
-| **AFL++ Hook Execution** | [`mutator.c`](file:///home/captainalan2/Research/adaptive-fuzzer/c_mutator/mutator.c) | `afl_custom_fuzz()`, `replenish_action_queue()` | L47–L94, L174–L210 |
+| **AFL++ Hook Execution** | [`mutator.c`](file:///home/captainalan2/Research/adaptive-fuzzer/c_mutator/mutator.c) | `afl_custom_fuzz()`, `select_next_action()` | L40–L88, L222–L252 |

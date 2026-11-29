@@ -162,12 +162,6 @@ class DQNTrainer:
         if self.gradient_steps % self.config.TARGET_SYNC == 0:
             self._sync_target_network()
 
-        # ── ε-greedy decay ────────────────────────────────────────────────
-        self.epsilon = max(
-            self.config.EPSILON_MIN,
-            self.epsilon * self.config.EPSILON_DECAY,
-        )
-
         # ── Metrics ───────────────────────────────────────────────────────
         if self.gradient_steps % self.config.LOG_INTERVAL == 0:
             logger.info(
@@ -205,6 +199,19 @@ class DQNTrainer:
             self.gradient_steps,
             self.model_version,
         )
+
+    def decay_epsilon_on_queue_cycle(self) -> float:
+        """Decay epsilon once per complete AFL++ queue cycle / episode horizon (DL-12).
+
+        Harmonizes config documentation with implementation by decoupling
+        epsilon decay from GPU gradient update frequency, preventing the 54-second
+        exploration collapse.
+        """
+        self.epsilon = max(
+            self.config.EPSILON_MIN,
+            self.epsilon * self.config.EPSILON_DECAY,
+        )
+        return self.epsilon
 
     def save_checkpoint(self, path: str) -> None:
         """Save online network weights and trainer state to a checkpoint file.

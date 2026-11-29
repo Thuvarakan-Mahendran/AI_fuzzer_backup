@@ -35,6 +35,7 @@ DEFAULT_TRACE_DIR: str = "/dev/shm/afl_dl_traces"
 _HEADER_FMT: str = "<II"        # seed_id (uint32), trace_len (uint32)
 _HEADER_SIZE: int = struct.calcsize(_HEADER_FMT)   # 8 bytes
 _EDGE_DTYPE: np.dtype = np.dtype("<u2")             # uint16 little-endian
+_STEP_DTYPE: np.dtype = np.dtype([("edge_id", "<u2"), ("hit_count_bin", "u1"), ("fault_flags", "u1")])
 
 
 def trace_path(seed_id: int, trace_dir: str = DEFAULT_TRACE_DIR) -> str:
@@ -54,6 +55,9 @@ def trace_path(seed_id: int, trace_dir: str = DEFAULT_TRACE_DIR) -> str:
 
 def read_trace(path: str) -> Tuple[int, np.ndarray]:
     """Read an execution trace file and return (seed_id, edge_ids).
+
+    Supports both legacy 2-byte uint16 edge streams and 4-byte
+    trace_step records (with hit-count and fault metadata).
 
     Args:
         path: Path to the .trace file.
@@ -81,18 +85,116 @@ def read_trace(path: str) -> Tuple[int, np.ndarray]:
     with open(path, "rb") as f:
         header = f.read(_HEADER_SIZE)
         seed_id, trace_len = struct.unpack(_HEADER_FMT, header)
+        body = f.read()
 
-        expected_body = trace_len * 2  # 2 bytes per uint16
-        body = f.read(expected_body)
+    if trace_len == 0:
+        return int(seed_id), np.zeros(0, dtype=_EDGE_DTYPE)
 
-    if len(body) < expected_body:
+    expected_body_2byte = trace_len * 2
+    expected_body_4byte = trace_len * 4
+
+    if len(body) >= expected_body_4byte and file_size == _HEADER_SIZE + expected_body_4byte:
+        # 4-byte trace_step format: uint16 edge_id, uint8 hit_bin, uint8 fault_flags
+        steps = np.frombuffer(body[:expected_body_4byte], dtype=_STEP_DTYPE)
+        edge_ids: np.ndarray = steps["edge_id"].copy()
+    elif len(body) >= expected_body_2byte:
+        # 2-byte uint16 format
+        edge_ids = np.frombuffer(body[:expected_body_2byte], dtype=_EDGE_DTYPE).copy()
+    else:
         raise ValueError(
-            f"Trace body truncated: expected {expected_body} bytes "
+            f"Trace body truncated: expected {expected_body_2byte} bytes "
             f"({trace_len} edges), got {len(body)} bytes: {path}"
         )
 
-    edge_ids: np.ndarray = np.frombuffer(body[:expected_body], dtype=_EDGE_DTYPE).copy()
     return int(seed_id), edge_ids
+
+
+def read_trace_with_metadata(
+    path: str,
+) -> Tuple[int, np.ndarray, np.ndarray, np.ndarray]:
+    """Read an execution trace file and return (seed_id, edge_ids, hit_counts, fault_flags).
+
+    Args:
+        path: Path to the .trace file.
+
+    Returns:
+        Tuple of:
+          - seed_id     (int): Queue entry index.
+          - edge_ids    (np.ndarray, uint16): Recorded edge IDs.
+          - hit_counts  (np.ndarray, uint8): Hit-count bins.
+          - fault_flags (np.ndarray, uint8): Fault status flags.
+    """
+    if not os.path.exists(path):
+        raise FileNotFoundError(f"Trace file not found: {path}")
+
+    file_size = os.path.getsize(path)
+    if file_size < _HEADER_SIZE:
+        raise ValueError(f"Trace file too small ({file_size} bytes): {path}")
+
+    with open(path, "rb") as f:
+        header = f.read(_HEADER_SIZE)
+        seed_id, trace_len = struct.unpack(_HEADER_FMT, header)
+        body = f.read()
+
+    if trace_len == 0:
+        return (
+            int(seed_id),
+            np.zeros(0, dtype=_EDGE_DTYPE),
+            np.zeros(0, dtype=np.uint8),
+            np.zeros(0, dtype=np.uint8),
+        )
+
+    expected_body_4byte = trace_len * 4
+    if len(body) >= expected_body_4byte and file_size == _HEADER_SIZE + expected_body_4byte:
+        steps = np.frombuffer(body[:expected_body_4byte], dtype=_STEP_DTYPE)
+        return (
+            int(seed_id),
+            steps["edge_id"].copy(),
+            steps["hit_count_bin"].copy(),
+            steps["fault_flags"].copy(),
+        )
+
+    # Legacy 2-byte format: default hit_counts to 1, fault_flags to 0
+    expected_body_2byte = trace_len * 2
+    if len(body) >= expected_body_2byte:
+        edges = np.frombuffer(body[:expected_body_2byte], dtype=_EDGE_DTYPE).copy()
+        hits = np.ones(trace_len, dtype=np.uint8)
+        faults = np.zeros(trace_len, dtype=np.uint8)
+        return int(seed_id), edges, hits, faults
+
+    raise ValueError(f"Trace body truncated: {path}")
+
+
+def write_trace_with_metadata(
+    path: str,
+    seed_id: int,
+    edge_ids: np.ndarray,
+    hit_counts: Optional[np.ndarray] = None,
+    fault_flags: Optional[np.ndarray] = None,
+) -> None:
+    """Write an execution trace in the 4-byte struct trace_step format.
+
+    Args:
+        path:        Destination file path.
+        seed_id:     AFL++ queue entry index.
+        edge_ids:    Array of edge IDs.
+        hit_counts:  Array of hit-count bins (defaults to 1).
+        fault_flags: Array of fault flags (defaults to 0).
+    """
+    os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
+    n = len(edge_ids)
+    steps = np.zeros(n, dtype=_STEP_DTYPE)
+    steps["edge_id"] = edge_ids.astype(np.uint16)
+    steps["hit_count_bin"] = (
+        hit_counts.astype(np.uint8) if hit_counts is not None else np.ones(n, dtype=np.uint8)
+    )
+    steps["fault_flags"] = (
+        fault_flags.astype(np.uint8) if fault_flags is not None else np.zeros(n, dtype=np.uint8)
+    )
+
+    with open(path, "wb") as f:
+        f.write(struct.pack(_HEADER_FMT, seed_id, n))
+        f.write(steps.tobytes())
 
 
 def read_trace_for_seed(

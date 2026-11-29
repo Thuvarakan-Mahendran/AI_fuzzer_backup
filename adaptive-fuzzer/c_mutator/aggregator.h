@@ -28,6 +28,14 @@
 /* EMA decay factor for operator usage history (not paper-specified) */
 #define HISTORY_DECAY 0.95f
 
+/* REWARD_USE_TIME_DECAY:
+ * 0 = Paper Eq. 1 faithful: R = delta_cov + lambda_crash*I_crash + lambda_novelty*I_novel
+ * 1 = Logarithmic time decay: delta_cov / ln(e + total_execs)
+ */
+#ifndef REWARD_USE_TIME_DECAY
+#define REWARD_USE_TIME_DECAY 0
+#endif
+
 /* -------------------------------------------------------------------------
  * afl_snapshot_t – Decoupled abstraction of one point-in-time AFL++ state.
  *
@@ -49,13 +57,17 @@ typedef struct {
  * One instance lives in mutator_state_t for the lifetime of a campaign.
  * ------------------------------------------------------------------------- */
 typedef struct {
-    uint8_t  prev_bitmap[AFL_BITMAP_BYTES]; /* Bitmap at last snapshot       */
-    uint64_t prev_crashes;                  /* Crash count at last snapshot  */
-    uint64_t prev_hangs;                    /* Hang count at last snapshot   */
-    uint32_t prev_entry;                    /* Queue index at last snapshot  */
-    float    history[HISTORY_DIM];          /* Decaying operator history     */
-    uint64_t total_execs;                   /* Monotonic execution counter   */
-    uint32_t last_delta_cov;                /* Coverage delta from last step */
+    uint8_t  prev_bitmap[AFL_BITMAP_BYTES];   /* Bitmap at last snapshot (for telemetry) */
+    uint8_t  global_bitmap[AFL_BITMAP_BYTES]; /* Running OR of all seen edges (REW-2)   */
+    uint64_t prev_crashes;                    /* Crash count at last snapshot            */
+    uint64_t prev_hangs;                      /* Hang count at last snapshot             */
+    uint32_t prev_entry;                      /* Queue index at last snapshot            */
+    float    history[HISTORY_DIM];            /* Decaying operator history               */
+    uint64_t total_execs;                     /* Monotonic execution counter             */
+    uint32_t last_delta_cov;                  /* Coverage delta from last step           */
+    uint8_t  last_found_crash;                /* 1 if last snapshot was a new crash (REW-4) */
+    uint8_t  last_entry_changed;              /* 1 if seed changed on last snapshot (REW-4) */
+    uint32_t last_fuzzed_entry;               /* Seed queue index that actually ran (REW-4) */
 } aggregator_t;
 
 /* -------------------------------------------------------------------------

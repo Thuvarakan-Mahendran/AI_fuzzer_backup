@@ -26,17 +26,17 @@ Wire-protocol definition shared between C mutator and Python daemon.
 ---
 
 ### `aggregator.h` / `aggregator.c`
-Feedback aggregator: snapshot diffing, reward computation, history vector management.
+Feedback aggregator: cumulative global coverage diffing, reward computation, decoupled state tracking, history vector management.
 
 | Function | Purpose |
 |---|---|
-| `agg_init(agg, trace_bits, map_size)` | Initialize aggregator, snapshot zero bitmap |
-| `agg_snapshot(agg)` | Save current bitmap state (deferred reward baseline) |
-| `agg_compute_reward(agg)` | Compute R_{t-1} = 10·Δcrashes + 1·Δnovelty_bits since last snapshot |
-| `agg_update_history(agg, op_id, success)` | Decay history vector and add usage/success for `op_id` |
-| `agg_build_mut_request(agg, msg, queue_changed)` | Fill a `mut_request_msg` ready to send over IPC |
+| `agg_init(agg)` | Zero-initialize aggregator, clearing `prev_bitmap` and `global_bitmap` |
+| `agg_fold_bitmap(trace_bits, size, out_cov)` | Fold 64 KB bitmap modulo 128 into 16 packed bytes (128-bit binary vector) |
+| `agg_compute_reward(agg, snap)` | Compute $R_{t-1} = \Delta_{\text{cov}} + 10\cdot\mathbb{I}_{\text{crash}} + 1\cdot\mathbb{I}_{\text{novel}}$ against `global_bitmap` (REW-2) with decoupled state updates (REW-4) and optional time decay (REW-1) |
+| `agg_update_history(agg, op_id)` | Decay 64-D history vector ($\times 0.95$) and credit executed operator |
+| `agg_build_mut_request(agg, snap, deferred_reward, out_msg)` | Fill a `mut_request_msg` ready to send over IPC, with `queue_cur_changed` from `last_entry_changed` |
 
-**Design:** Coverage bitmap is compared 64 bits at a time using `__builtin_popcountll` over the 65 536-byte AFL++ bitmap (8 192 loop iterations).
+**Design:** Cumulative global bitmap (`global_bitmap`) is updated with newly seen bits, eliminating path alternation inflation (REW-2). State diffs are evaluated before overwriting baselines (REW-4).
 
 ---
 
@@ -96,10 +96,12 @@ Unit test binary for the aggregator (compiled as `test_agg`).
 |---|---|
 | `test_zero_reward` | Reward is 0.0 when bitmap and crash/hang counters don't change |
 | `test_crash_novelty_reward` | Reward correctly adds crash (×10) + novelty (×1) contributions |
-| `test_fold_nonzero` | `agg_snapshot` folds new bits into seen_bits; re-snap gives zero novelty |
+| `test_fold_nonzero` | Packed output `out_cov[16]` is non-zero when active edges present |
 | `test_no_double_count` | Second snap without changes gives 0 reward (no double-counting) |
 | `test_history_decay` | History vector decays toward zero after N update cycles |
 | `test_build_mut_request` | `agg_build_mut_request` sets correct msg type and coverage bytes |
+| `test_rew2_alternating_paths` | Alternating paths A and B produce zero reward on repeats (REW-2 fix) |
+| `test_rew4_state_decoupling` | Validates crash detection, seed attribution, and `queue_cur_changed` in `mutator.c` order (REW-4 fix) |
 
 ---
 

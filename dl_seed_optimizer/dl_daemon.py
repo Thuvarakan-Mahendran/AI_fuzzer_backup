@@ -59,6 +59,40 @@ from server_python.socket_server import (
 logger = logging.getLogger("dl_daemon")
 
 
+class ActiveSeedRound:
+    """Tracks feedback and accumulated metrics for a seed's active fuzzing round (DL-7 Option C)."""
+
+    def __init__(self, seed_id: int, tokens: torch.LongTensor, length: int) -> None:
+        self.seed_id: int = seed_id
+        self.tokens: torch.LongTensor = tokens
+        self.length: int = length
+        self.accumulated_edges: int = 0
+        self.found_crash: int = 0
+        self.exec_count: int = 0
+
+    def add_feedback(self, delta_edges: int, crash: int) -> None:
+        """Accumulate feedback from one mutation execution during this round."""
+        self.accumulated_edges += max(0, int(delta_edges))
+        if crash:
+            self.found_crash = 1
+        self.exec_count += 1
+
+    def compute_total_reward(self) -> float:
+        """Compute the total scalar reward for the completed seed round.
+
+        Implements Base Paper Eq. 1 applied at the seed round level:
+            R_round = delta_edges + 10.0 * I_crash + 1.0 * I_novel
+        Uses compute_dl_reward for centralized consistency with reward.py.
+        """
+        return compute_dl_reward(
+            prev_total_edges=0,
+            curr_total_edges=self.accumulated_edges,
+            prev_crashes=0,
+            curr_crashes=self.found_crash,
+            total_execs=self.exec_count,
+        )
+
+
 class BackgroundDQNWorker:
     """Asynchronous background worker that runs DQN training steps."""
 
@@ -108,8 +142,10 @@ class DLDaemon:
         self.checkpoint_path = checkpoint_path
         self.enable_training = enable_training
 
-        # Q-value Cache: (seed_id, model_version) -> float
-        self.q_cache: Dict[Tuple[int, int], float] = {}
+        # Q-value Cache (DL-11): seed_id -> (q_val, timestamp, step_at_eval)
+        self.q_cache: Dict[int, Tuple[float, float, int]] = {}
+        self.cache_ttl: float = getattr(self.config, "CACHE_TTL_SECONDS", 30.0)
+        self.cache_max_steps: int = getattr(self.config, "CACHE_MAX_STEPS", 100)
         self.cache_lock = threading.Lock()
 
         # Ranking state: recent Q-values for percentile thresholding
@@ -120,6 +156,11 @@ class DLDaemon:
         self.seed_traces: Dict[int, Tuple[torch.LongTensor, int]] = {}
         self.last_seed_id: Optional[int] = None
         self.seed_traces_lock = threading.Lock()
+
+        # Seed round state tracking for DL-7 Option C (Episodic MDP)
+        self.active_round: Optional[ActiveSeedRound] = None
+        self.prev_round: Optional[ActiveSeedRound] = None
+        self.active_round_lock = threading.Lock()
 
         # IPC Server
         self.server = IPCServer(socket_path=self.socket_path)
@@ -157,31 +198,114 @@ class DLDaemon:
         logger.debug("Target network synced: cleared Q-value cache.")
 
     def should_accept(self, q_value: float) -> int:
-        """Determine whether to accept or skip a seed based on Q-ranking & ε-greedy."""
-        # ε-greedy exploration: accept with probability ε
-        if np.random.rand() < self.trainer.epsilon:
-            return 1
+        """Determine whether to accept or skip a seed based on Q-ranking / exploration.
 
+        When config.USE_CONTINUOUS_ENERGY is True (DL-5 Option A, default), all seeds
+        are accepted (returns 1) to eliminate corpus starvation deadlock, and mutation
+        budget is scaled continuously via compute_energy_scale().
+
+        When config.USE_CONTINUOUS_ENERGY is False (DL-5 Option B fallback), smooth
+        probabilistic gating is applied with a guaranteed exploration floor (P_min = 0.20).
+        """
         with self.ranking_lock:
             self.recent_q_values.append(q_value)
             if len(self.recent_q_values) > 500:
                 self.recent_q_values.pop(0)
 
-            # If fewer than 10 samples, accept all
+        if getattr(self.config, "USE_CONTINUOUS_ENERGY", True):
+            # Option A: Continuous energy scheduling - accept all seeds, no starvation
+            return 1
+
+        return self.should_accept_probabilistic(q_value)
+
+    def should_accept_probabilistic(self, q_value: float) -> int:
+        """Probabilistic acceptance with guaranteed 20% exploration floor (DL-5 Option B).
+
+        Replaces the hard binary median cutoff with a temperature-scaled logistic
+        probability clamped to [0.20, 1.0], preventing starvation of novel seeds.
+        """
+        with self.ranking_lock:
             if len(self.recent_q_values) < 10:
                 return 1
+            q_median = float(np.median(self.recent_q_values))
+            q_iqr = float(np.percentile(self.recent_q_values, 75) - np.percentile(self.recent_q_values, 25)) + 1e-6
 
-            threshold = float(np.percentile(self.recent_q_values, 100.0 - self.config.ACCEPT_PERCENTILE))
-            return 1 if q_value >= threshold else 0
+        # Temperature-scaled sigmoid
+        x = (q_value - q_median) / q_iqr
+        prob = 1.0 / (1.0 + np.exp(-x))
+
+        # Clamp probability to range [0.20, 1.0] (prevents total starvation)
+        prob_clamped = max(0.20, min(1.0, float(prob)))
+
+        # Exploration check (floor is max(prob_clamped, epsilon))
+        if np.random.rand() < max(prob_clamped, self.trainer.epsilon):
+            return 1
+
+        return 0
+
+    def compute_energy_scale(self, q_value: float) -> float:
+        """Compute continuous mutation energy scaling factor from Q-value (DL-4).
+
+        Maps predicted expected yield Q(S) to an energy multiplier in [0.2, 4.0]
+        based on running z-score statistics over recent candidate seeds.
+        """
+        with self.ranking_lock:
+            if len(self.recent_q_values) < 10:
+                return 1.0
+            mean = float(np.mean(self.recent_q_values))
+            std = float(np.std(self.recent_q_values))
+            z_score = (q_value - mean) / (std + 1e-6)
+            return float(np.clip(1.0 + 0.5 * z_score, 0.2, 4.0))
+
+    def _flush_round_unlocked(self, round_obj: Optional[ActiveSeedRound]) -> None:
+        """Flush a completed seed round into the replay buffer (DL-7 Option C & DL-10)."""
+        if round_obj is None:
+            return
+
+        total_reward = round_obj.compute_total_reward()
+        # DL-10 & Alg 1 Lines 6-8: Replay buffer curation
+        # Only store transitions with positive reward or a crash discovery.
+        # DL-13: Ensure trace length > 0.
+        if (total_reward > 0.0 or round_obj.found_crash) and round_obj.length > 0:
+            transition = Transition(
+                seed_id=round_obj.seed_id,
+                trace_tokens=round_obj.tokens,
+                trace_len=round_obj.length,
+                reward=total_reward,
+                next_trace_tokens=round_obj.tokens,  # Masked out by done=True
+                next_trace_len=round_obj.length,
+                done=True,  # EPISODE BOUNDARY: Cancels bootstrap term in trainer!
+            )
+            self.trainer.buffer.push(transition)
+            logger.debug(
+                "Flushed seed round %d: reward=%.2f, execs=%d, crash=%d",
+                round_obj.seed_id,
+                total_reward,
+                round_obj.exec_count,
+                round_obj.found_crash,
+            )
+
+    def _flush_all_rounds(self) -> None:
+        """Thread-safe flush of all active/pending rounds (e.g. on shutdown/client disconnect)."""
+        with self.active_round_lock:
+            if self.prev_round is not None:
+                self._flush_round_unlocked(self.prev_round)
+                self.prev_round = None
+            if self.active_round is not None:
+                self._flush_round_unlocked(self.active_round)
+                self.active_round = None
 
     def score_trace(self, seed_id: int, edges: np.ndarray) -> float:
-        """Score an execution trace and cache the result."""
-        model_ver = self.trainer.model_version
-        cache_key = (seed_id, model_ver)
+        """Score an execution trace and cache the result with TTL & step limits (DL-11)."""
+        now = time.time()
+        curr_step = self.trainer.gradient_steps
 
         with self.cache_lock:
-            if cache_key in self.q_cache:
-                return self.q_cache[cache_key]
+            if seed_id in self.q_cache:
+                q_val, cached_time, cached_step = self.q_cache[seed_id]
+                # Valid only if within TTL and within gradient step tolerance (DL-11)
+                if (now - cached_time < self.cache_ttl) and (curr_step - cached_step < self.cache_max_steps):
+                    return q_val
 
         if len(edges) == 0:
             q_val = 0.0
@@ -192,7 +316,7 @@ class DLDaemon:
                 q_val = self.trainer.online_net.score_single(tokens)
 
         with self.cache_lock:
-            self.q_cache[cache_key] = q_val
+            self.q_cache[seed_id] = (q_val, now, curr_step)
 
         return q_val
 
@@ -226,12 +350,44 @@ class DLDaemon:
                     except Exception as e:
                         logger.debug("Could not read trace at %s: %s", trace_path, e)
 
-                    # Store trace for potential replay transition
-                    tokens = tokenize_fixed(edges) if len(edges) > 0 else torch.zeros(0, dtype=torch.long)
+                    # DL-13: Ingestion gating – discard empty/unreadable traces before replay insertion
+                    if len(edges) == 0:
+                        logger.warning(
+                            "Seed %d produced empty/unreadable trace (%s); skipping replay insertion",
+                            seed_id,
+                            trace_path,
+                        )
+                        q_val = 0.0
+                        verdict = 1  # Default to accept
+                        resp = pack_trace_score(q_val, verdict)
+                        conn.send(resp)
+                        continue
+
+                    # Store valid non-empty trace for potential replay transition
+                    tokens = tokenize_fixed(edges)
+                    trace_len = len(edges)
                     with self.seed_traces_lock:
-                        self.seed_traces[seed_id] = (tokens, len(edges))
+                        self.seed_traces[seed_id] = (tokens, trace_len)
                         prev_seed = self.last_seed_id
                         self.last_seed_id = seed_id
+
+                    # Manage episodic active seed round (DL-7 Option C)
+                    with self.active_round_lock:
+                        if self.prev_round is not None:
+                            self._flush_round_unlocked(self.prev_round)
+                            self.prev_round = None
+
+                        if self.active_round is not None:
+                            if self.active_round.seed_id != seed_id:
+                                # Save as prev_round in case deferred tail reward arrives for it (REW-4 / DL-8)
+                                self.prev_round = self.active_round
+                                self.active_round = ActiveSeedRound(seed_id, tokens, trace_len)
+                            else:
+                                if self.active_round.exec_count > 0:
+                                    self._flush_round_unlocked(self.active_round)
+                                self.active_round = ActiveSeedRound(seed_id, tokens, trace_len)
+                        else:
+                            self.active_round = ActiveSeedRound(seed_id, tokens, trace_len)
 
                     # Inference scoring
                     q_val = self.score_trace(seed_id, edges)
@@ -249,38 +405,41 @@ class DLDaemon:
                     found_crash = rew_msg["found_crash"]
                     total_execs = rew_msg["total_execs"]
 
-                    # Compute reward
-                    reward = compute_dl_reward(
-                        prev_total_edges=0,
-                        curr_total_edges=delta_edges,
-                        prev_crashes=0,
-                        curr_crashes=found_crash,
-                        total_execs=total_execs,
-                    )
+                    # Accumulate reward feedback into active seed round (DL-7 Option C)
+                    with self.active_round_lock:
+                        if self.active_round is not None and self.active_round.seed_id == seed_id:
+                            # If prev_round was still lingering, flush it now
+                            if self.prev_round is not None:
+                                self._flush_round_unlocked(self.prev_round)
+                                self.prev_round = None
+                            self.active_round.add_feedback(delta_edges, found_crash)
+                        elif self.prev_round is not None and self.prev_round.seed_id == seed_id:
+                            # Tail execution feedback belonging to prev_round (REW-4 / DL-8)
+                            self.prev_round.add_feedback(delta_edges, found_crash)
+                            self._flush_round_unlocked(self.prev_round)
+                            self.prev_round = None
+                        else:
+                            # Seed ID doesn't match active or prev round (e.g. cold start / skipped trace)
+                            if self.prev_round is not None:
+                                self._flush_round_unlocked(self.prev_round)
+                                self.prev_round = None
+                            if self.active_round is not None:
+                                self._flush_round_unlocked(self.active_round)
+                                self.active_round = None
 
-                    # Add experience to replay buffer if we have previous trace
-                    with self.seed_traces_lock:
-                        if seed_id in self.seed_traces and len(self.seed_traces) >= 2:
-                            curr_toks, curr_len = self.seed_traces[seed_id]
-                            # Next trace is the most recent seed other than seed_id
-                            next_id = self.last_seed_id if self.last_seed_id != seed_id else seed_id
-                            next_toks, next_len = self.seed_traces.get(next_id, (curr_toks, curr_len))
+                            with self.seed_traces_lock:
+                                trace_info = self.seed_traces.get(seed_id)
 
-                            transition = Transition(
-                                seed_id=seed_id,
-                                trace_tokens=curr_toks,
-                                trace_len=curr_len,
-                                reward=reward,
-                                next_trace_tokens=next_toks,
-                                next_trace_len=next_len,
-                                done=(found_crash == 1),
-                            )
-                            self.trainer.buffer.push(transition)
+                            if trace_info is not None:
+                                tok, l = trace_info
+                                self.active_round = ActiveSeedRound(seed_id, tok, l)
+                                self.active_round.add_feedback(delta_edges, found_crash)
                 else:
                     logger.warning("Unknown message type: 0x%02x (%d bytes)", msg_type, len(data))
 
         finally:
             conn.close()
+            self._flush_all_rounds()
             logger.info("Client session ended. Handled %d trace queries, %d rewards.", n_queries, n_rewards)
 
     def serve_forever(self) -> None:
@@ -291,7 +450,10 @@ class DLDaemon:
 
         try:
             while self.running:
-                client_res = self.server.accept(timeout=0.5)
+                try:
+                    client_res = self.server.accept(timeout=0.5)
+                except Exception:
+                    break
                 if client_res is None:
                     continue
                 conn, _ = client_res
@@ -303,6 +465,7 @@ class DLDaemon:
     def stop(self) -> None:
         """Clean shutdown."""
         self.running = False
+        self._flush_all_rounds()
         if self.worker:
             self.worker.stop()
         if self.checkpoint_path:

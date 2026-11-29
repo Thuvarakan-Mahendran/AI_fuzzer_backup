@@ -62,6 +62,22 @@ class TestComputeDLReward:
             curr_crashes=0,
             total_execs=execs,
         )
+        # Default Paper Eq. 1: norm_cov = delta
+        expected = float(delta) + LAMBDA_NOVELTY
+        assert r == pytest.approx(expected, rel=1e-6)
+
+    def test_novelty_reward_with_time_decay(self):
+        """When use_time_decay=True, reward uses log-normalized delta."""
+        delta = 5
+        execs = 500
+        r = compute_dl_reward(
+            prev_total_edges=100,
+            curr_total_edges=100 + delta,
+            prev_crashes=0,
+            curr_crashes=0,
+            total_execs=execs,
+            use_time_decay=True,
+        )
         expected_norm_cov = delta / math.log(math.e + execs)
         expected = expected_norm_cov + LAMBDA_NOVELTY
         assert r == pytest.approx(expected, rel=1e-6)
@@ -77,8 +93,7 @@ class TestComputeDLReward:
             curr_crashes=1,
             total_execs=execs,
         )
-        norm_cov = delta / math.log(math.e + execs)
-        expected = norm_cov + LAMBDA_CRASH + LAMBDA_NOVELTY
+        expected = float(delta) + LAMBDA_CRASH + LAMBDA_NOVELTY
         assert r == pytest.approx(expected, rel=1e-6)
 
     def test_reward_always_non_negative(self):
@@ -87,11 +102,17 @@ class TestComputeDLReward:
             r = compute_dl_reward(0, 0, 0, 0, execs)
             assert r >= 0.0
 
-    def test_reward_decreases_with_more_execs(self):
-        """Same delta_cov → smaller norm_cov reward as total_execs grows."""
+    def test_reward_decreases_with_more_execs_when_decay_enabled(self):
+        """With use_time_decay=True, same delta_cov → smaller reward as total_execs grows."""
+        r_early = compute_dl_reward(0, 10, 0, 0, 10, use_time_decay=True)
+        r_late = compute_dl_reward(0, 10, 0, 0, 100_000, use_time_decay=True)
+        assert r_early > r_late
+
+    def test_reward_invariant_to_execs_by_default(self):
+        """With use_time_decay=False (Paper Eq. 1), reward is invariant to total_execs."""
         r_early = compute_dl_reward(0, 10, 0, 0, 10)
         r_late = compute_dl_reward(0, 10, 0, 0, 100_000)
-        assert r_early > r_late
+        assert r_early == pytest.approx(r_late, rel=1e-6)
 
     def test_larger_delta_cov_gives_larger_reward(self):
         """More new edges → larger reward (all else equal)."""
@@ -139,23 +160,29 @@ class TestComputeDLReward:
     def test_matches_aggregator_formula_known_values(self):
         """Verify against hand-computed aggregator.c formula result.
 
-        aggregator.c formula:
-          norm_cov = delta_cov / log(e + total_execs)
-          R = norm_cov + LAMBDA_CRASH*i_crash + LAMBDA_NOVELTY*i_novel
+        Paper Eq. 1:
+          R = delta_cov + LAMBDA_CRASH*i_crash + LAMBDA_NOVELTY*i_novel
+          R = 10 + 10*1 + 1*1 = 21.0
 
-        Test case: delta_cov=10, total_execs=100, crash=True, novel=True
+        With use_time_decay=True:
+          norm_cov = delta_cov / log(e + total_execs)
           denom = log(e + 100) = log(102.718...) ≈ 4.632
           norm_cov = 10 / 4.632 ≈ 2.159
           R = 2.159 + 10*1 + 1*1 = 13.159
         """
         delta = 10
         execs = 100
+        # 1. Paper Eq. 1 default (unnormalized)
+        r_default = compute_dl_reward(0, delta, 0, 1, execs)
+        assert r_default == pytest.approx(21.0, rel=1e-6)
+
+        # 2. Time decay mode
         expected_denom = math.log(math.e + execs)
         expected_norm_cov = delta / expected_denom
-        expected_r = expected_norm_cov + 10.0 + 1.0
+        expected_r_decay = expected_norm_cov + 10.0 + 1.0
 
-        r = compute_dl_reward(0, delta, 0, 1, execs)
-        assert r == pytest.approx(expected_r, rel=1e-6)
+        r_decay = compute_dl_reward(0, delta, 0, 1, execs, use_time_decay=True)
+        assert r_decay == pytest.approx(expected_r_decay, rel=1e-6)
 
 
 class TestComputeDLRewardFromSnapshot:

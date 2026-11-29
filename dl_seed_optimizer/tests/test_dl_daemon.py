@@ -63,15 +63,16 @@ class TestDLDaemonCore:
         assert not fast_daemon.trainer.target_net.training
 
     def test_q_cache_and_invalidation(self, fast_daemon):
-        """Q-value is cached and invalidated when target sync occurs."""
+        """Q-value is cached with TTL/step limits and invalidated on target sync (DL-11)."""
         edges = np.array([1, 2, 3], dtype=np.uint16)
         seed_id = 42
 
-        # First score computes and caches
+        # First score computes and caches (seed_id -> (q_val, timestamp, step))
         q1 = fast_daemon.score_trace(seed_id, edges)
-        key = (seed_id, fast_daemon.trainer.model_version)
-        assert key in fast_daemon.q_cache
-        assert fast_daemon.q_cache[key] == q1
+        assert seed_id in fast_daemon.q_cache
+        cached_val, cached_time, cached_step = fast_daemon.q_cache[seed_id]
+        assert cached_val == q1
+        assert cached_step == fast_daemon.trainer.gradient_steps
 
         # Second score fetches from cache
         q2 = fast_daemon.score_trace(seed_id, edges)
@@ -81,21 +82,69 @@ class TestDLDaemonCore:
         fast_daemon._on_target_sync()
         assert len(fast_daemon.q_cache) == 0
 
-    def test_should_accept_distribution(self, fast_daemon):
-        """Acceptance logic produces binary verdicts."""
-        fast_daemon.trainer.epsilon = 0.0  # Deterministic test
+    def test_q_cache_ttl_and_step_expiration(self, fast_daemon):
+        """Cache entry expires when TTL or step-tolerance is exceeded (DL-11)."""
+        edges = np.array([1, 2, 3], dtype=np.uint16)
+        seed_id = 101
+
+        fast_daemon.score_trace(seed_id, edges)
+        assert seed_id in fast_daemon.q_cache
+        orig_val, orig_time, orig_step = fast_daemon.q_cache[seed_id]
+
+        # Simulate time aging beyond TTL (30s)
+        fast_daemon.q_cache[seed_id] = (orig_val, orig_time - 35.0, orig_step)
+        fast_daemon.score_trace(seed_id, edges)
+        assert fast_daemon.q_cache[seed_id][1] > orig_time  # Refreshed timestamp
+
+        # Simulate gradient step staleness beyond CACHE_MAX_STEPS (100)
+        fast_daemon.trainer.gradient_steps += 105
+        fast_daemon.score_trace(seed_id, edges)
+        assert fast_daemon.q_cache[seed_id][2] == fast_daemon.trainer.gradient_steps
+
+    def test_should_accept_continuous_and_probabilistic(self, fast_daemon):
+        """Under continuous energy scheduling (DL-5 Option A), all seeds are accepted to avoid starvation.
+        Under probabilistic mode (DL-5 Option B), minimum exploration floor is enforced."""
+        # Option A (default): Continuous energy mode accepts all candidate seeds
+        assert fast_daemon.config.USE_CONTINUOUS_ENERGY is True
         for i in range(20):
             fast_daemon.should_accept(float(i))
+        assert fast_daemon.should_accept(-1000.0) == 1
+        assert fast_daemon.should_accept(1000.0) == 1
 
-        # High Q should be accepted
+        # Option B fallback: Probabilistic gating
+        fast_daemon.config.USE_CONTINUOUS_ENERGY = False
+        fast_daemon.trainer.epsilon = 0.0
+        # High Q accepted
         assert fast_daemon.should_accept(100.0) == 1
-        # Low Q should be skipped
-        assert fast_daemon.should_accept(-100.0) == 0
+        # Probabilistic acceptance enforces >= 20% floor
+        trials = [fast_daemon.should_accept_probabilistic(-1000.0) for _ in range(500)]
+        accept_rate = sum(trials) / len(trials)
+        assert accept_rate >= 0.15, f"Expected >= 15% empirical floor, got {accept_rate}"
 
     def test_epsilon_greedy_exploration(self, fast_daemon):
-        """When epsilon is 1.0, all seeds are accepted."""
+        """When epsilon is 1.0, all seeds are accepted in probabilistic mode."""
+        fast_daemon.config.USE_CONTINUOUS_ENERGY = False
         fast_daemon.trainer.epsilon = 1.0
         assert fast_daemon.should_accept(-1000.0) == 1
+
+    def test_compute_energy_scale(self, fast_daemon):
+        """Verify continuous mutation energy scaling factor computation (DL-4)."""
+        # When fewer than 10 samples, returns default 1.0
+        assert fast_daemon.compute_energy_scale(5.0) == 1.0
+
+        # Populate recent_q_values: mean=10.0, std > 0
+        for val in [8.0, 9.0, 10.0, 11.0, 12.0, 8.0, 9.0, 10.0, 11.0, 12.0]:
+            fast_daemon.should_accept(val)
+
+        # Higher expected yield Q(S) should yield higher energy multiplier
+        scale_high = fast_daemon.compute_energy_scale(20.0)
+        scale_mid = fast_daemon.compute_energy_scale(10.0)
+        scale_low = fast_daemon.compute_energy_scale(-10.0)
+
+        assert scale_high > scale_mid > scale_low
+        assert 0.2 <= scale_low <= 4.0
+        assert 0.2 <= scale_high <= 4.0
+        assert scale_mid == pytest.approx(1.0, abs=0.1)
 
 
 class TestDLDaemonIPC:
@@ -131,6 +180,158 @@ class TestDLDaemonIPC:
         client.send(rew)
 
         time.sleep(0.05)
+        client.close()
+        time.sleep(0.05)
+        daemon.stop()
+
+        # Verify transition was flushed to replay buffer with done=True (DL-7 Option C)
+        assert len(daemon.trainer.buffer) == 1
+        t = daemon.trainer.buffer._buffer[0]
+        assert t.seed_id == 1
+        assert t.done is True
+        assert t.reward == pytest.approx(6.0)  # 5 edges + 1 novel
+
+    def test_active_seed_round_accumulation(self, test_socket_path, tmp_path):
+        """Multiple MSG_DL_REWARD messages within a round accumulate feedback (DL-7)."""
+        cfg = DLConfig(MIN_BUFFER_SIZE=10, BATCH_SIZE=4)
+        daemon = DLDaemon(config=cfg, socket_path=test_socket_path, enable_training=False)
+
+        server_thread = threading.Thread(target=daemon.serve_forever, daemon=True)
+        server_thread.start()
+        time.sleep(0.1)
+
+        trace_file = str(tmp_path / "seed_10.trace")
+        write_trace(trace_file, seed_id=10, edge_ids=np.array([1, 2, 3], dtype=np.uint16))
+
+        client = socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+        client.connect(test_socket_path)
+
+        # Submit trace for seed 10
+        client.send(pack_trace_submit(seed_id=10, trace_path=trace_file))
+        client.recv(1024)
+
+        # Send two reward messages for the same active seed
+        client.send(pack_dl_reward(seed_id=10, delta_edges=4, found_crash=0, total_execs=1))
+        time.sleep(0.02)
+        client.send(pack_dl_reward(seed_id=10, delta_edges=6, found_crash=1, total_execs=2))
+        time.sleep(0.02)
+
+        # Before seed boundary, no premature transition should be pushed
+        assert len(daemon.trainer.buffer) == 0
+
+        # Close client session which triggers round boundary flush
+        client.close()
+        time.sleep(0.05)
+        daemon.stop()
+
+        # Exactly 1 transition pushed with accumulated metrics
+        assert len(daemon.trainer.buffer) == 1
+        t = daemon.trainer.buffer._buffer[0]
+        assert t.seed_id == 10
+        assert t.done is True
+        # Reward = 10 edges + 10.0 crash + 1.0 novel = 21.0
+        assert t.reward == pytest.approx(21.0)
+
+    def test_seed_round_flush_on_new_seed(self, test_socket_path, tmp_path):
+        """Switching seeds via MSG_TRACE_SUBMIT flushes the previous seed round (DL-7 Option C)."""
+        cfg = DLConfig(MIN_BUFFER_SIZE=10, BATCH_SIZE=4)
+        daemon = DLDaemon(config=cfg, socket_path=test_socket_path, enable_training=False)
+
+        server_thread = threading.Thread(target=daemon.serve_forever, daemon=True)
+        server_thread.start()
+        time.sleep(0.1)
+
+        tf1 = str(tmp_path / "seed_1.trace")
+        tf2 = str(tmp_path / "seed_2.trace")
+        write_trace(tf1, seed_id=1, edge_ids=np.array([10, 20], dtype=np.uint16))
+        write_trace(tf2, seed_id=2, edge_ids=np.array([30, 40], dtype=np.uint16))
+
+        client = socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+        client.connect(test_socket_path)
+
+        # Round 1: Seed 1
+        client.send(pack_trace_submit(seed_id=1, trace_path=tf1))
+        client.recv(1024)
+        client.send(pack_dl_reward(seed_id=1, delta_edges=8, found_crash=0, total_execs=1))
+        time.sleep(0.02)
+
+        # Round 2: Seed 2 arrives (signals round 1 boundary)
+        client.send(pack_trace_submit(seed_id=2, trace_path=tf2))
+        client.recv(1024)
+        client.send(pack_dl_reward(seed_id=2, delta_edges=3, found_crash=0, total_execs=2))
+        time.sleep(0.02)
+
+        client.close()
+        time.sleep(0.05)
+        daemon.stop()
+
+        # Both seed 1 and seed 2 are stored as distinct episodic transitions with done=True
+        assert len(daemon.trainer.buffer) == 2
+        t1 = daemon.trainer.buffer._buffer[0]
+        t2 = daemon.trainer.buffer._buffer[1]
+
+        assert t1.seed_id == 1
+        assert t1.done is True
+        assert t1.reward == pytest.approx(9.0)  # 8 edges + 1 novel
+
+        assert t2.seed_id == 2
+        assert t2.done is True
+        assert t2.reward == pytest.approx(4.0)  # 3 edges + 1 novel
+
+    def test_zero_reward_round_curation(self, test_socket_path, tmp_path):
+        """Zero-yield rounds (0 edges, 0 crashes) are curated out of replay buffer (DL-10)."""
+        cfg = DLConfig(MIN_BUFFER_SIZE=10, BATCH_SIZE=4)
+        daemon = DLDaemon(config=cfg, socket_path=test_socket_path, enable_training=False)
+
+        server_thread = threading.Thread(target=daemon.serve_forever, daemon=True)
+        server_thread.start()
+        time.sleep(0.1)
+
+        tf = str(tmp_path / "zero.trace")
+        write_trace(tf, seed_id=5, edge_ids=np.array([10, 20], dtype=np.uint16))
+
+        client = socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+        client.connect(test_socket_path)
+
+        client.send(pack_trace_submit(seed_id=5, trace_path=tf))
+        client.recv(1024)
+        client.send(pack_dl_reward(seed_id=5, delta_edges=0, found_crash=0, total_execs=50))
+        time.sleep(0.02)
+
+        client.close()
+        time.sleep(0.05)
+        daemon.stop()
+
+        # Gated out: 0 transitions in replay buffer
+        assert len(daemon.trainer.buffer) == 0
+
+    def test_empty_trace_ingestion_gating(self, test_socket_path, tmp_path):
+        """Empty trace is gated out: receives q=0, accept=1, and is not stored in seed_traces (DL-13)."""
+        cfg = DLConfig(MIN_BUFFER_SIZE=10, BATCH_SIZE=4)
+        daemon = DLDaemon(config=cfg, socket_path=test_socket_path, enable_training=False)
+
+        server_thread = threading.Thread(target=daemon.serve_forever, daemon=True)
+        server_thread.start()
+        time.sleep(0.1)
+
+        empty_trace_file = str(tmp_path / "empty.trace")
+        write_trace(empty_trace_file, seed_id=99, edge_ids=np.array([], dtype=np.uint16))
+
+        client = socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+        client.connect(test_socket_path)
+
+        req = pack_trace_submit(seed_id=99, trace_path=empty_trace_file)
+        client.send(req)
+
+        resp = client.recv(1024)
+        score_data = unpack_trace_score(resp)
+        assert score_data["q_value"] == 0.0
+        assert score_data["accept"] == 1
+
+        # Must not be stored in seed_traces memory for replay
+        with daemon.seed_traces_lock:
+            assert 99 not in daemon.seed_traces
+
         client.close()
         daemon.stop()
 

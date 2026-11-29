@@ -22,7 +22,7 @@ import torch.nn as nn
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", ".."))
 
 from dl_seed_optimizer.config import DLConfig
-from dl_seed_optimizer.models import DQNHead, SeedEncoder, SeedQNetwork
+from dl_seed_optimizer.models import DQNHead, MultiFeatureSeedEncoder, SeedEncoder, SeedQNetwork
 from dl_seed_optimizer.tokenizer import pad_traces, tokenize_fixed
 
 
@@ -272,3 +272,28 @@ class TestSeedQNetwork:
         q = net.score_single(tokens)
         assert isinstance(q, float)
         assert not (q != q)  # not NaN
+
+
+class TestTraceRobustnessAndMultiFeature:
+    """Tests for DL-13 defensive clamping and DL-2 multi-feature encoding."""
+
+    def test_empty_trace_forward_clamp(self, cfg):
+        """Zero-length trace does not crash pack_padded_sequence due to clamp (DL-13)."""
+        enc = SeedEncoder(cfg.VOCAB_SIZE, cfg.EMBED_DIM, cfg.GRU_HIDDEN, cfg.GRU_LAYERS)
+        tokens = torch.zeros((1, 5), dtype=torch.long)
+        lengths = torch.tensor([0], dtype=torch.long)
+        # Should not raise RuntimeError from pack_padded_sequence
+        out = enc(tokens, lengths)
+        assert out.shape == (1, cfg.GRU_HIDDEN)
+
+    def test_multi_feature_seed_encoder_forward(self, cfg):
+        """MultiFeatureSeedEncoder combines edges and fault flags into latent vector (DL-2)."""
+        mf_enc = MultiFeatureSeedEncoder(vocab_size=cfg.VOCAB_SIZE, hidden_size=cfg.GRU_HIDDEN)
+        edge_ids = torch.randint(1, 1000, (2, 8), dtype=torch.long)
+        fault_flags = torch.zeros((2, 8), dtype=torch.long)
+        fault_flags[0, 5] = 1  # Crash on token 5 of first sequence
+        lengths = torch.tensor([8, 4], dtype=torch.long)
+
+        out = mf_enc(edge_ids, fault_flags, lengths)
+        assert out.shape == (2, cfg.GRU_HIDDEN)
+        assert not torch.isnan(out).any()

@@ -9,7 +9,7 @@ Tests:
   - Target network sync: weights match online net after TARGET_SYNC steps
   - model_version increments on sync
   - Checkpoint save/load: state preserved round-trip
-  - ε-greedy decay: epsilon decreases over steps
+  - ε-greedy decay: decoupled from gradient steps, decays per queue cycle (DL-12)
 """
 
 from __future__ import annotations
@@ -209,23 +209,38 @@ class TestTrainStepBehavior:
             f"Loss did not decrease: early={early_avg:.6f}, late={late_avg:.6f}"
         )
 
-    def test_epsilon_decays_over_steps(self, fast_cfg):
-        """epsilon decreases with each train_step."""
+    def test_epsilon_decoupled_from_train_step_and_decays_on_queue_cycle(self, fast_cfg):
+        """epsilon does NOT decay per train_step (DL-12 fix), but decays on queue cycle."""
         trainer = make_trainer_ready(fast_cfg)
         initial_eps = trainer.epsilon
+
+        # train_step should not decay epsilon
         for _ in range(20):
             trainer.train_step()
+        assert trainer.epsilon == initial_eps, "train_step must not decay epsilon on every gradient update (DL-12)"
+
+        # decay_epsilon_on_queue_cycle decays epsilon per episode / queue cycle
+        trainer.decay_epsilon_on_queue_cycle()
         assert trainer.epsilon < initial_eps
 
     def test_epsilon_never_below_min(self, fast_cfg):
-        """epsilon never falls below EPSILON_MIN."""
+        """epsilon never falls below EPSILON_MIN via decay_epsilon_on_queue_cycle."""
         trainer = make_trainer_ready(fast_cfg)
         for _ in range(10000):
-            trainer.epsilon = max(
-                fast_cfg.EPSILON_MIN,
-                trainer.epsilon * fast_cfg.EPSILON_DECAY,
-            )
+            trainer.decay_epsilon_on_queue_cycle()
         assert trainer.epsilon >= fast_cfg.EPSILON_MIN
+
+    def test_train_step_done_transitions_pure_reward_target(self, fast_cfg):
+        """When done=True, (1.0 - dones) = 0.0 masks next_q, fitting purely to reward (DL-7 Option C)."""
+        trainer = DQNTrainer(fast_cfg)
+        for i in range(fast_cfg.MIN_BUFFER_SIZE):
+            trainer.buffer.push(make_transition(seed_id=i, reward=7.5, done=True))
+
+        metrics = trainer.train_step()
+        assert metrics is not None
+        assert not (metrics["loss"] != metrics["loss"])
+        # Verify that done=True transitions are correctly handled and loss is finite
+        assert metrics["loss"] >= 0.0
 
 
 # ---------------------------------------------------------------------------

@@ -22,11 +22,6 @@
  * Increase if targeting larger protocols. */
 #define MUTATOR_MAX_SIZE 256
 
-/* Number of operator IDs requested per IPC round-trip.
- * Larger batches reduce socket overhead; smaller batches react faster to
- * coverage changes.  8 is a sensible default. */
-#define MUTATOR_BATCH_SIZE 8
-
 /* -------------------------------------------------------------------------
  * mutator_state_t – Persistent per-campaign mutator state
  * ------------------------------------------------------------------------- */
@@ -39,12 +34,26 @@ typedef struct {
 
     uint8_t       *out_buf;     /* Heap buffer for the mutated output frame  */
     size_t         max_size;    /* Hard cap on output size (MUTATOR_MAX_SIZE)*/
-
-    /* Batch action cache: PPO returns up to MUT_BATCH_MAX IDs at once.
-     * They are consumed one per afl_custom_fuzz() invocation. */
-    uint16_t       action_queue[MUT_BATCH_MAX];
-    uint8_t        action_count;/* Number of valid entries in action_queue   */
-    uint8_t        action_idx;  /* Next index to consume                     */
+    uint16_t       last_action; /* Last scheduled and applied operator ID    */
 } mutator_state_t;
+
+/* -------------------------------------------------------------------------
+ * AFL++ Custom Mutator API entry points
+ * ------------------------------------------------------------------------- */
+mutator_state_t *afl_custom_init(afl_state_t *afl, unsigned int seed);
+
+/* Hook invoked upon adding and calibrating a new queue entry (DL-3 fix) */
+uint8_t afl_custom_queue_new_entry(mutator_state_t *data,
+                                   const uint8_t *filename_new_queue,
+                                   const uint8_t *filename_orig_queue);
+
+/* Hook invoked before fuzzing a selected seed */
+uint8_t afl_custom_queue_get(mutator_state_t *data, const uint8_t *filename);
+
+size_t afl_custom_fuzz(mutator_state_t *data, uint8_t *buf, size_t buf_size,
+                       uint8_t **out_buf, uint8_t *add_buf,
+                       size_t add_buf_size, size_t max_size);
+
+void afl_custom_deinit(mutator_state_t *data);
 
 #endif /* MUTATOR_H */

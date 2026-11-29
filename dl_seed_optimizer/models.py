@@ -112,9 +112,11 @@ class SeedEncoder(nn.Module):
 
         # Pack for efficient variable-length GRU processing.
         # enforce_sorted=False: handles arbitrary length ordering.
+        # Defensive clamp to ensure lengths >= 1 (DL-13 guard against PyTorch RuntimeError)
+        lengths_cpu = torch.clamp(lengths.cpu(), min=1)
         packed = nn.utils.rnn.pack_padded_sequence(
             embedded,
-            lengths.cpu(),
+            lengths_cpu,
             batch_first=True,
             enforce_sorted=False,
         )
@@ -126,14 +128,76 @@ class SeedEncoder(nn.Module):
         return h_n[-1]  # equivalent to h_n.squeeze(0) when num_layers=1
 
 
+class MultiFeatureSeedEncoder(nn.Module):
+    """Encodes variable-length traces containing edge IDs and fault status flags (DL-2).
+
+    Combines a 28-dimensional edge embedding with a 4-dimensional fault status
+    embedding (crash, hang, timeout, clean) into a 32-dim joint representation
+    per step before feeding into the GRU.
+    """
+
+    def __init__(
+        self,
+        vocab_size: int = 65537,
+        hidden_size: int = 128,
+        num_layers: int = 1,
+    ) -> None:
+        super().__init__()
+        self.edge_embed = nn.Embedding(vocab_size, 28, padding_idx=0)
+        self.fault_embed = nn.Embedding(8, 4, padding_idx=0)  # Up to 8 fault flag bits
+        self.gru = nn.GRU(
+            input_size=32,
+            hidden_size=hidden_size,
+            num_layers=num_layers,
+            batch_first=True,
+            bidirectional=False,
+        )
+
+    def forward(
+        self,
+        edge_ids: torch.LongTensor,
+        fault_flags: torch.LongTensor,
+        lengths: torch.LongTensor,
+    ) -> torch.Tensor:
+        """Encode a batch of multi-feature trace steps.
+
+        Args:
+            edge_ids:    [batch, max_seq_len] uint16 edge tokens.
+            fault_flags: [batch, max_seq_len] fault metadata flags.
+            lengths:     [batch] valid trace lengths.
+
+        Returns:
+            [batch, hidden_size] latent vector.
+        """
+        edge_ids = edge_ids.to(self.edge_embed.weight.device)
+        fault_flags = fault_flags.to(self.fault_embed.weight.device)
+        x = torch.cat([self.edge_embed(edge_ids), self.fault_embed(fault_flags)], dim=-1)
+
+        lengths_cpu = torch.clamp(lengths.cpu(), min=1)
+        packed = nn.utils.rnn.pack_padded_sequence(
+            x,
+            lengths_cpu,
+            batch_first=True,
+            enforce_sorted=False,
+        )
+        _, h_n = self.gru(packed)
+        return h_n[-1]
+
+
 class DQNHead(nn.Module):
-    """Maps a latent seed vector to a scalar Q-value.
+    r"""Maps a latent seed vector to a scalar Q-value.
 
     Architecture: Linear(latent_dim→hidden_dim) → ReLU → Linear(hidden_dim→1)
 
-    This is the DQN's action-value head. Since we treat each seed as a
-    distinct 'state' (not action), Q(seed) is a scalar rating of how
-    valuable it is to fuzz that seed next.
+    Contextual Expected-Yield Regression (DL-4 & DL-7 Resolution):
+    In accordance with the base paper's formulation and the DL-4 resolution,
+    this head maps the latent GRU representation of an execution trace tau(S)
+    to a scalar utility score V(S) \equiv Q(S) predicting the expected cumulative
+    fuzzing reward R_round(S) of fuzzing seed S. Since we treat each seed round
+    as an episodic trial (done=True, DL-7 Option C), the Bellman target collapses
+    to pure yield regression without artificial bootstrap inflation.
+    AFL++ uses this scalar score for queue prioritization and continuous mutation
+    energy allocation (perf_score scaling).
     """
 
     def __init__(self, latent_dim: int = 128, hidden_dim: int = 64) -> None:

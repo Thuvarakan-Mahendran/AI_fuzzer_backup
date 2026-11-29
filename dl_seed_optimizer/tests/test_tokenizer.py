@@ -38,8 +38,10 @@ from dl_seed_optimizer.trace_reader import (
     list_available_traces,
     read_trace,
     read_trace_for_seed,
+    read_trace_with_metadata,
     trace_path,
     write_trace,
+    write_trace_with_metadata,
 )
 
 
@@ -224,6 +226,29 @@ class TestWriteReadTrace:
         edges = np.zeros(n, dtype=np.uint16)
         write_trace(path, seed_id=0, edge_ids=edges)
         assert os.path.getsize(path) == 8 + 2 * n
+
+    def test_metadata_trace_round_trip(self, tmp_path):
+        """4-byte trace_step format round-trips edge_id, hit_count, and fault_flags (DL-2)."""
+        path = str(tmp_path / "meta.trace")
+        seed_id = 77
+        edges = np.array([100, 200, 300], dtype=np.uint16)
+        hits = np.array([1, 4, 8], dtype=np.uint8)
+        faults = np.array([0, 1, 0], dtype=np.uint8)
+
+        write_trace_with_metadata(path, seed_id, edges, hits, faults)
+        assert os.path.getsize(path) == 8 + 4 * 3
+
+        # Standard read_trace seamlessly extracts edge_ids
+        sid, rec_edges = read_trace(path)
+        assert sid == seed_id
+        np.testing.assert_array_equal(rec_edges, edges)
+
+        # Full metadata read extracts all fields
+        sid2, rec_edges2, rec_hits, rec_faults = read_trace_with_metadata(path)
+        assert sid2 == seed_id
+        np.testing.assert_array_equal(rec_edges2, edges)
+        np.testing.assert_array_equal(rec_hits, hits)
+        np.testing.assert_array_equal(rec_faults, faults)
 
 
 class TestReadTraceErrors:

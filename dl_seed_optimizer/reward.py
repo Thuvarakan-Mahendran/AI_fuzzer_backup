@@ -27,6 +27,9 @@ from typing import Optional
 LAMBDA_CRASH: float = 10.0
 LAMBDA_NOVELTY: float = 1.0
 
+# REW-1: Paper Eq. 1 default (False: unnormalized delta_cov) vs time-decay (True)
+USE_TIME_DECAY: bool = False
+
 
 def compute_dl_reward(
     prev_total_edges: int,
@@ -34,6 +37,7 @@ def compute_dl_reward(
     prev_crashes: int,
     curr_crashes: int,
     total_execs: int,
+    use_time_decay: Optional[bool] = None,
 ) -> float:
     """Compute seed-level reward after one fuzzing round.
 
@@ -48,15 +52,16 @@ def compute_dl_reward(
         prev_crashes:     Total crash count before fuzzing this seed.
         curr_crashes:     Total crash count after fuzzing this seed.
         total_execs:      Total campaign executions (monotonically increasing).
-                          Used in log-normalization to guard against reward
-                          growth as coverage saturates.
+        use_time_decay:   If True, applies logarithmic time-decay divisor
+                          1 / ln(e + total_execs). If False, uses raw delta_cov
+                          faithful to Paper Eq. 1. Defaults to USE_TIME_DECAY (False).
 
     Returns:
         Scalar reward R ∈ [0, +∞). Zero if no new coverage or crashes.
 
     Examples:
-        >>> compute_dl_reward(100, 105, 0, 0, 500)   # 5 new edges, no crash
-        5 / log(e + 500) + 0 + 1.0
+        >>> compute_dl_reward(100, 105, 0, 0, 500)   # 5 new edges, no crash (Paper Eq. 1)
+        5.0 + 0.0 + 1.0 = 6.0
         >>> compute_dl_reward(100, 100, 0, 1, 500)   # crash found, no new edges
         0.0 + 10.0 + 0.0 = 10.0
         >>> compute_dl_reward(100, 100, 0, 0, 500)   # nothing new
@@ -67,9 +72,12 @@ def compute_dl_reward(
 
     delta_cov = max(0, curr_total_edges - prev_total_edges)
 
-    # Log-normalize to guard against reward growth as coverage saturates.
-    # Denominator is always > 1 since math.e > 1.
-    norm_cov: float = delta_cov / math.log(math.e + total_execs)
+    # REW-1: Log-normalization (time decay) vs raw coverage delta (Paper Eq. 1)
+    decay_flag = USE_TIME_DECAY if use_time_decay is None else use_time_decay
+    if decay_flag:
+        norm_cov: float = delta_cov / math.log(math.e + total_execs)
+    else:
+        norm_cov = float(delta_cov)
 
     i_crash: float = 1.0 if curr_crashes > prev_crashes else 0.0
     i_novel: float = 1.0 if delta_cov > 0 else 0.0
@@ -81,6 +89,7 @@ def compute_dl_reward_from_snapshot(
     prev_snapshot: dict,
     curr_snapshot: dict,
     total_execs: int,
+    use_time_decay: Optional[bool] = None,
 ) -> float:
     """Convenience wrapper accepting snapshot dicts.
 
@@ -90,6 +99,7 @@ def compute_dl_reward_from_snapshot(
         prev_snapshot: State before fuzzing (keys: 'total_edges', 'crashes').
         curr_snapshot: State after fuzzing (keys: 'total_edges', 'crashes').
         total_execs:   Total campaign execution count.
+        use_time_decay: Optional time decay flag.
 
     Returns:
         Scalar reward float.
@@ -100,6 +110,7 @@ def compute_dl_reward_from_snapshot(
         prev_crashes=int(prev_snapshot["crashes"]),
         curr_crashes=int(curr_snapshot["crashes"]),
         total_execs=int(total_execs),
+        use_time_decay=use_time_decay,
     )
 
 

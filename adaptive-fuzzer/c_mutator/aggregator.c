@@ -58,44 +58,64 @@ void agg_fold_bitmap(const uint8_t *trace_bits, size_t size,
 /* -------------------------------------------------------------------------
  * agg_compute_reward
  *
- * Reward formula:
- *   delta_cov  = popcount( cur_bitmap & ~prev_bitmap )   [new bits set]
- *   norm_cov   = delta_cov / log(e + total_execs)        [saturation guard]
- *   I_crash    = 1 if snap->saved_crashes > agg->prev_crashes
- *   I_novel    = 1 if delta_cov > 0
- *   R          = norm_cov + LAMBDA_CRASH*I_crash + LAMBDA_NOVELTY*I_novel
+ * Reward formula (Base paper Eq. 1):
+ *   R = norm_cov + LAMBDA_CRASH*I_crash + LAMBDA_NOVELTY*I_novel
  *
- * After computing the reward, the aggregator adopts snap as the new baseline
- * (prev_bitmap is updated, prev_crashes/hangs/entry are stored).
+ * Where:
+ *   delta_cov   = popcount( cur_bitmap & ~global_bitmap )  [REW-2: global cumulative novelty]
+ *   norm_cov    = delta_cov (or delta_cov / ln(e + execs) if REWARD_USE_TIME_DECAY=1) [REW-1]
+ *   I_crash     = 1 if snap->saved_crashes > agg->prev_crashes
+ *   I_novel     = 1 if delta_cov > 0
+ *
+ * State decoupling (REW-4):
+ *   Evaluates crash differences, entry change, and fuzzed seed ID BEFORE
+ *   overwriting stored baseline fields.
  * ------------------------------------------------------------------------- */
 float agg_compute_reward(aggregator_t *agg, const afl_snapshot_t *snap)
 {
     uint32_t delta_cov = 0;
 
+    /* REW-4: Evaluate state differences BEFORE updating stored baseline */
+    uint8_t crash_occurred = (snap && snap->saved_crashes > agg->prev_crashes) ? 1u : 0u;
+    uint8_t entry_changed  = (snap && snap->current_entry != agg->prev_entry) ? 1u : 0u;
+    uint32_t fuzzed_entry  = (agg->total_execs == 0 && snap) ? snap->current_entry : agg->prev_entry;
+
+    /* REW-2: Compare against cumulative campaign-wide global_bitmap */
     if (snap && snap->trace_bits) {
-        /* Compare current and previous bitmap 8 bytes at a time */
-        const uint64_t *cur64  = (const uint64_t *)snap->trace_bits;
-        const uint64_t *prev64 = (const uint64_t *)agg->prev_bitmap;
+        uint64_t *global64    = (uint64_t *)agg->global_bitmap;
+        const uint64_t *cur64 = (const uint64_t *)snap->trace_bits;
         size_t words = (snap->bitmap_size < AFL_BITMAP_BYTES)
                        ? snap->bitmap_size / 8
                        : AFL_BITMAP_BYTES / 8;
 
         for (size_t i = 0; i < words; i++) {
-            uint64_t novel = cur64[i] & (~prev64[i]);
-            if (novel)
+            uint64_t cur_word = cur64[i];
+            if (!cur_word)
+                continue;
+
+            uint64_t novel = cur_word & (~global64[i]);
+            if (novel) {
                 delta_cov += (uint32_t)__builtin_popcountll(novel);
+                global64[i] |= novel; /* Incorporate newly discovered global edges */
+            }
         }
     }
 
     agg->total_execs++;
-    agg->last_delta_cov = delta_cov;
+    agg->last_delta_cov     = delta_cov;
+    agg->last_found_crash   = crash_occurred;
+    agg->last_entry_changed = entry_changed;
+    agg->last_fuzzed_entry  = fuzzed_entry;
 
-    /* Log-normalize to guard against reward growth as coverage saturates */
+    /* REW-1: Paper Eq. 1 default (unnormalized) vs logarithmic time decay */
+#if REWARD_USE_TIME_DECAY
     float norm_cov = (float)delta_cov
                      / logf((float)(M_E + (double)agg->total_execs));
+#else
+    float norm_cov = (float)delta_cov;
+#endif
 
-    float i_crash  = (snap && snap->saved_crashes > agg->prev_crashes)
-                     ? 1.0f : 0.0f;
+    float i_crash  = crash_occurred ? 1.0f : 0.0f;
     float i_novel  = (delta_cov > 0) ? 1.0f : 0.0f;
 
     float reward = norm_cov
@@ -146,7 +166,8 @@ void agg_build_mut_request(aggregator_t *agg, const afl_snapshot_t *snap,
 {
     out_msg->type             = MSG_MUT_REQ;
     out_msg->deferred_reward  = deferred_reward;
-    out_msg->queue_cur_changed = (snap && snap->current_entry != agg->prev_entry)
+    out_msg->queue_cur_changed = (agg->last_entry_changed ||
+                                  (snap && snap->current_entry != agg->prev_entry))
                                  ? 1u : 0u;
 
     /* Pack 128-bit folded coverage into coverage_vec[16] */

@@ -135,7 +135,6 @@ trap cleanup EXIT INT TERM
 echo "[1/4] Starting PPO Mutation Scheduler daemon..."
 python3 "${RESEARCH_DIR}/ppo_scheduler/ppo_daemon.py" \
     --sock "$AI_SOCK" \
-    --batch-size 8 \
     > "${PROJECT_DIR}/logs/ppo_daemon_${TARGET}.log" 2>&1 &
 PPO_PID=$!
 

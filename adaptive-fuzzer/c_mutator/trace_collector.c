@@ -71,6 +71,8 @@ uint32_t trace_extract_from_bitmap(trace_buffer_t *buf,
     if (!buf || !trace_bits || bitmap_size == 0)
         return 0;
 
+    /* DL-1 Note: Iterates bitmap indices linearly (0..bitmap_size-1),
+     * serializing covered edge IDs as a canonical path-membership set. */
     uint32_t added = 0;
     for (size_t i = 0; i < bitmap_size; i++) {
         if (trace_bits[i]) {
@@ -113,6 +115,54 @@ int trace_flush(const trace_buffer_t *buf, char *out_path, size_t out_path_size)
         if (fwrite(buf->edges, sizeof(uint16_t), buf->len, fp) != buf->len) {
             fclose(fp);
             return 0;
+        }
+    }
+
+    fclose(fp);
+    return 1;
+}
+
+int trace_flush_with_metadata(const trace_buffer_t *buf,
+                              uint8_t fault_flags,
+                              char *out_path,
+                              size_t out_path_size)
+{
+    if (!buf)
+        return 0;
+
+    char path[256];
+    snprintf(path, sizeof(path), "%s/%u.trace", TRACE_DIR, buf->seed_id);
+
+    if (out_path && out_path_size > 0) {
+        strncpy(out_path, path, out_path_size - 1);
+        out_path[out_path_size - 1] = '\0';
+    }
+
+    FILE *fp = fopen(path, "wb");
+    if (!fp) {
+        perror("[trace_collector] fopen trace file failed");
+        return 0;
+    }
+
+    uint32_t header[2];
+    header[0] = buf->seed_id;
+    header[1] = buf->len;
+
+    if (fwrite(header, sizeof(uint32_t), 2, fp) != 2) {
+        fclose(fp);
+        return 0;
+    }
+
+    if (buf->len > 0 && buf->edges) {
+        for (uint32_t i = 0; i < buf->len; i++) {
+            struct trace_step_record step;
+            step.edge_id       = buf->edges[i];
+            step.hit_count_bin = 1; /* Default hit count bucket */
+            step.fault_flags   = fault_flags;
+            if (fwrite(&step, sizeof(struct trace_step_record), 1, fp) != 1) {
+                fclose(fp);
+                return 0;
+            }
         }
     }
 

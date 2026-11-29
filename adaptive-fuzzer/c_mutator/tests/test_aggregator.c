@@ -235,6 +235,128 @@ static int test_build_mut_request(void)
     return 0;
 }
 
+/* ---- Test 7: REW-2 Global coverage prevents alternating path churn ---- */
+
+static int test_rew2_alternating_paths(void)
+{
+    aggregator_t agg;
+    agg_init(&agg);
+
+    uint8_t pathA[AFL_BITMAP_BYTES], pathB[AFL_BITMAP_BYTES];
+    memset(pathA, 0, sizeof(pathA));
+    memset(pathB, 0, sizeof(pathB));
+    pathA[100] = 1;  /* Path A covers edge 100 */
+    pathB[200] = 1;  /* Path B covers edge 200 */
+
+    afl_snapshot_t sA = { .trace_bits = pathA, .bitmap_size = AFL_BITMAP_BYTES };
+    afl_snapshot_t sB = { .trace_bits = pathB, .bitmap_size = AFL_BITMAP_BYTES };
+
+    /* Exec 1: Path A (first time) -> should get novelty reward */
+    float r1 = agg_compute_reward(&agg, &sA);
+    if (r1 <= 0.0f || agg.last_delta_cov != 1)
+        FAIL("test_rew2_alternating_paths", "Exec 1 (Path A) should have delta_cov=1");
+
+    /* Exec 2: Path B (first time) -> should get novelty reward */
+    float r2 = agg_compute_reward(&agg, &sB);
+    if (r2 <= 0.0f || agg.last_delta_cov != 1)
+        FAIL("test_rew2_alternating_paths", "Exec 2 (Path B) should have delta_cov=1");
+
+    /* Exec 3: Path A again -> ALREADY in global_bitmap, must produce 0 novelty! */
+    float r3 = agg_compute_reward(&agg, &sA);
+    if (agg.last_delta_cov != 0 || !floats_close(r3, 0.0f, 1e-5f))
+        FAIL("test_rew2_alternating_paths",
+             "Exec 3 (Path A repeat) must yield delta_cov=0 and reward=0 (REW-2)");
+
+    /* Exec 4: Path B again -> ALREADY in global_bitmap, must produce 0 novelty! */
+    float r4 = agg_compute_reward(&agg, &sB);
+    if (agg.last_delta_cov != 0 || !floats_close(r4, 0.0f, 1e-5f))
+        FAIL("test_rew2_alternating_paths",
+             "Exec 4 (Path B repeat) must yield delta_cov=0 and reward=0 (REW-2)");
+
+    PASS("test_rew2_alternating_paths");
+    return 0;
+}
+
+/* ---- Test 8: REW-4 State decoupling & seed transition attribution ------ */
+
+static int test_rew4_state_decoupling(void)
+{
+    aggregator_t agg;
+    agg_init(&agg);
+
+    uint8_t bm[AFL_BITMAP_BYTES];
+    memset(bm, 0, sizeof(bm));
+
+    /* Step 1: Normal execution of Seed 0 */
+    afl_snapshot_t s1 = {
+        .trace_bits    = bm,
+        .bitmap_size   = AFL_BITMAP_BYTES,
+        .saved_crashes = 0,
+        .current_entry = 0,
+    };
+    float r1 = agg_compute_reward(&agg, &s1);
+    (void)r1;
+    if (agg.last_fuzzed_entry != 0 || agg.last_entry_changed != 0 || agg.last_found_crash != 0)
+        FAIL("test_rew4_state_decoupling", "Step 1: Expected fuzzed_entry=0, changed=0, crash=0");
+
+    struct mut_request_msg m1;
+    agg_build_mut_request(&agg, &s1, 0.0f, &m1);
+    if (m1.queue_cur_changed != 0)
+        FAIL("test_rew4_state_decoupling", "Step 1: queue_cur_changed should be 0");
+
+    /* Step 2: Seed 0 execution triggers a crash */
+    afl_snapshot_t s2 = {
+        .trace_bits    = bm,
+        .bitmap_size   = AFL_BITMAP_BYTES,
+        .saved_crashes = 1,
+        .current_entry = 0,
+    };
+    agg_compute_reward(&agg, &s2);
+    if (agg.last_found_crash != 1)
+        FAIL("test_rew4_state_decoupling", "Step 2: last_found_crash should be 1 (REW-4)");
+    if (agg.last_fuzzed_entry != 0)
+        FAIL("test_rew4_state_decoupling", "Step 2: last_fuzzed_entry should be 0");
+
+    /* Step 3: AFL++ switches to Seed 1 */
+    afl_snapshot_t s3 = {
+        .trace_bits    = bm,
+        .bitmap_size   = AFL_BITMAP_BYTES,
+        .saved_crashes = 1,
+        .current_entry = 1,
+    };
+    agg_compute_reward(&agg, &s3);
+    if (agg.last_fuzzed_entry != 0)
+        FAIL("test_rew4_state_decoupling", "Step 3: last_fuzzed_entry must attribute to Seed 0 (REW-4)");
+    if (agg.last_entry_changed != 1)
+        FAIL("test_rew4_state_decoupling", "Step 3: last_entry_changed should be 1 (REW-4)");
+
+    struct mut_request_msg m3;
+    agg_build_mut_request(&agg, &s3, 0.0f, &m3);
+    if (m3.queue_cur_changed != 1)
+        FAIL("test_rew4_state_decoupling", "Step 3: queue_cur_changed must be 1 for PPO done flag (REW-4)");
+
+    /* Step 4: Continued execution on Seed 1 */
+    afl_snapshot_t s4 = {
+        .trace_bits    = bm,
+        .bitmap_size   = AFL_BITMAP_BYTES,
+        .saved_crashes = 1,
+        .current_entry = 1,
+    };
+    agg_compute_reward(&agg, &s4);
+    if (agg.last_fuzzed_entry != 1)
+        FAIL("test_rew4_state_decoupling", "Step 4: last_fuzzed_entry must be Seed 1");
+    if (agg.last_entry_changed != 0)
+        FAIL("test_rew4_state_decoupling", "Step 4: last_entry_changed should be 0");
+
+    struct mut_request_msg m4;
+    agg_build_mut_request(&agg, &s4, 0.0f, &m4);
+    if (m4.queue_cur_changed != 0)
+        FAIL("test_rew4_state_decoupling", "Step 4: queue_cur_changed should be 0");
+
+    PASS("test_rew4_state_decoupling");
+    return 0;
+}
+
 /* ---- Main ------------------------------------------------------------- */
 
 int main(void)
@@ -247,10 +369,12 @@ int main(void)
     failures += test_no_double_count();
     failures += test_history_decay();
     failures += test_build_mut_request();
+    failures += test_rew2_alternating_paths();
+    failures += test_rew4_state_decoupling();
 
     if (failures == 0) {
-        printf("\n[PASS] Aggregator synthetic unit tests succeeded. (%d/6)\n",
-               6 - failures);
+        printf("\n[PASS] Aggregator synthetic unit tests succeeded. (%d/8)\n",
+               8 - failures);
         return 0;
     } else {
         fprintf(stderr, "\n[FAIL] %d test(s) failed.\n", failures);

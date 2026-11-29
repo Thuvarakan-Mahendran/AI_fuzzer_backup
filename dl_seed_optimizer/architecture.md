@@ -192,19 +192,20 @@ $$I_{\text{novel}} = \begin{cases} 1.0 & \text{if } \Delta\text{cov\_bits} > 0 \
 In [`mutator.c#L53-L67`](file:///home/captainalan2/Research/adaptive-fuzzer/c_mutator/mutator.c#L53-L67), when `replenish_action_queue()` executes:
 1. `agg_compute_reward()` executes 64-bit popcount diffing over the 65,536-byte bitmap:
    ```c
-   delta_cov += (uint32_t)__builtin_popcountll(cur64[i] & (~prev64[i]));
+   delta_cov += (uint32_t)__builtin_popcountll(cur_word & (~global64[i]));
+   global64[i] |= novel; /* REW-2 fix: cumulative global tracking */
    ```
-2. The mutator constructs a `struct dl_reward_msg` (14 bytes):
+2. The mutator constructs a `struct dl_reward_msg` (14 bytes) using decoupled evaluation state (REW-4 fix):
    ```c
    struct dl_reward_msg dl_rew;
    dl_rew.type        = MSG_DL_REWARD;
-   dl_rew.seed_id     = state->agg.prev_entry;
-   dl_rew.delta_edges = delta_cov;
-   dl_rew.found_crash = (snap.saved_crashes > state->agg.prev_crashes) ? 1 : 0;
+   dl_rew.seed_id     = state->agg.last_fuzzed_entry;  /* Correctly attributed to fuzzed seed */
+   dl_rew.delta_edges = state->agg.last_delta_cov;     /* True new global edges */
+   dl_rew.found_crash = state->agg.last_found_crash;   /* Evaluated before state overwrite */
    dl_rew.total_execs = (uint32_t)state->agg.total_execs;
    ipc_client_send_dl_reward(state->dl_ipc, &dl_rew);
    ```
-3. `dl_daemon.py` unpacks `MSG_DL_REWARD`, computes $R$ via `compute_dl_reward()`, and pushes a transition to `ReplayBuffer`.
+3. `dl_daemon.py` unpacks `MSG_DL_REWARD`, computes $R$ via `compute_dl_reward()` (using raw unnormalized $\Delta_{\text{cov}}$ matching Base Paper Eq. 1, with optional time decay, REW-1 fix), and pushes a transition to `ReplayBuffer`.
 
 ---
 

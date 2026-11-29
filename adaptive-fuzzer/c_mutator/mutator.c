@@ -20,6 +20,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <stdio.h>
+#include <sys/stat.h>
 
 /* -------------------------------------------------------------------------
  * Internal helpers
@@ -34,12 +35,12 @@ static uint16_t fallback_action(void)
 }
 
 /**
- * replenish_action_queue – Send a MUT_REQ via ipc_client and fill action_queue
- *                          from MUT_RESP, or fall back to a random action.
+ * select_next_action – Send MSG_MUT_REQ to PPO agent with 1:1 deferred reward
+ *                      and state, receive exactly one scheduled operator action.
  */
-static void replenish_action_queue(mutator_state_t *state)
+static uint16_t select_next_action(mutator_state_t *state)
 {
-    /* Build the current AFL++ snapshot */
+    /* Build the current AFL++ snapshot from immediate preceding execution */
     afl_snapshot_t snap = {
         .trace_bits    = state->afl->fsrv.trace_bits,
         .bitmap_size   = state->afl->fsrv.map_size
@@ -50,7 +51,7 @@ static void replenish_action_queue(mutator_state_t *state)
         .current_entry = state->afl->current_entry,
     };
 
-    /* Compute deferred reward from previous execution */
+    /* Compute deferred reward from previous single execution */
     float r_deferred = agg_compute_reward(&state->agg, &snap);
 
     /* Send real-time reward feedback to DL daemon if connected */
@@ -58,9 +59,9 @@ static void replenish_action_queue(mutator_state_t *state)
         struct dl_reward_msg dl_rew;
         memset(&dl_rew, 0, sizeof(dl_rew));
         dl_rew.type        = MSG_DL_REWARD;
-        dl_rew.seed_id     = state->agg.prev_entry;
+        dl_rew.seed_id     = state->agg.last_fuzzed_entry;
         dl_rew.delta_edges = state->agg.last_delta_cov;
-        dl_rew.found_crash = (snap.saved_crashes > state->agg.prev_crashes) ? 1 : 0;
+        dl_rew.found_crash = state->agg.last_found_crash;
         dl_rew.total_execs = (uint32_t)state->agg.total_execs;
         ipc_client_send_dl_reward(state->dl_ipc, &dl_rew);
     }
@@ -71,25 +72,20 @@ static void replenish_action_queue(mutator_state_t *state)
     agg_build_mut_request(&state->agg, &snap, r_deferred, &req);
 
     /* Attempt IPC round-trip via decoupled socket client */
-    struct mut_response_msg resp;
-    memset(&resp, 0, sizeof(resp));
+    if (ipc_client_is_connected(state->ipc)) {
+        struct mut_response_msg resp;
+        memset(&resp, 0, sizeof(resp));
 
-    if (ipc_client_send_mut_req(state->ipc, &req) &&
-        ipc_client_recv_mut_resp(state->ipc, &resp)) {
-
-        if (resp.count > 0) {
-            uint8_t cnt = (resp.count > MUT_BATCH_MAX) ? MUT_BATCH_MAX : resp.count;
-            state->action_count = cnt;
-            memcpy(state->action_queue, resp.actions, (size_t)cnt * sizeof(uint16_t));
-            state->action_idx   = 0;
-            return;
+        if (ipc_client_send_mut_req(state->ipc, &req) &&
+            ipc_client_recv_mut_resp(state->ipc, &resp)) {
+            if (resp.action < TOTAL_OPERATORS) {
+                return resp.action;
+            }
         }
     }
 
     /* Fallback: single random operator */
-    state->action_count    = 1;
-    state->action_queue[0] = fallback_action();
-    state->action_idx      = 0;
+    return fallback_action();
 }
 
 /* -------------------------------------------------------------------------
@@ -142,42 +138,98 @@ mutator_state_t *afl_custom_init(afl_state_t *afl, unsigned int seed)
         fprintf(stderr, "[mutator] connected to dl daemon at %s\n", DL_SOCKET_PATH);
     }
 
-    /* Initialise action cache as empty so the first fuzz call triggers replenishment */
-    state->action_count = 0;
-    state->action_idx   = 0;
+    /* Initialise last_action tracking */
+    state->last_action = 0;
 
     return state;
+}
+
+/**
+ * afl_custom_queue_new_entry – Invoked immediately after a new seed is
+ *                               added and calibrated.
+ *
+ * At this exact moment, data->afl->fsrv.trace_bits genuinely represents
+ * THIS candidate seed's calibrated execution trace (resolving DL-3 trace
+ * provenance misattribution).
+ *
+ * Parameters:
+ *   data:                Mutator state pointer
+ *   filename_new_queue:  File path of the newly enqueued seed
+ *   filename_orig_queue: File path of the seed that produced it (or NULL)
+ *
+ * Returns:
+ *   0 (no file modification needed)
+ */
+uint8_t afl_custom_queue_new_entry(mutator_state_t *data,
+                                   const uint8_t *filename_new_queue,
+                                   const uint8_t *filename_orig_queue)
+{
+    (void)filename_orig_queue;
+
+    if (!data || !data->afl || !data->afl->fsrv.trace_bits)
+        return 0;
+
+    /* Extract seed ID from filename if possible, e.g. "id:000005" or "id_000005" */
+    uint32_t seed_id = 0;
+    if (filename_new_queue) {
+        const char *id_ptr = strstr((const char *)filename_new_queue, "id:");
+        if (!id_ptr) {
+            id_ptr = strstr((const char *)filename_new_queue, "id_");
+        }
+        if (id_ptr) {
+            seed_id = (uint32_t)strtoul(id_ptr + 3, NULL, 10);
+        } else if (data->afl->queued_items > 0) {
+            seed_id = (uint32_t)(data->afl->queued_items - 1);
+        }
+    } else if (data->afl->queued_items > 0) {
+        seed_id = (uint32_t)(data->afl->queued_items - 1);
+    }
+
+    size_t map_sz = data->afl->fsrv.map_size
+                    ? (size_t)data->afl->fsrv.map_size
+                    : AFL_BITMAP_BYTES;
+
+    /* Snapshot the calibrated trace belonging specifically to this seed */
+    trace_begin(&data->trace_buf, seed_id);
+    trace_extract_from_bitmap(&data->trace_buf, data->afl->fsrv.trace_bits, map_sz);
+
+    char trace_path[TRACE_PATH_MAX];
+    trace_flush(&data->trace_buf, trace_path, sizeof(trace_path));
+
+    return 0;
 }
 
 /**
  * afl_custom_queue_get – Seed prioritization hook.
  *
  * Called by AFL++ when it is about to switch to a new queue entry.
+ * Note (DL-3 Fix): The candidate seed has NOT been executed yet in this cycle.
+ * We must NEVER extract fsrv.trace_bits here, as it contains the previous mutant.
+ * Instead, we query the pre-saved calibrated trace written during
+ * afl_custom_queue_new_entry().
+ *
  * First queries the DL seed prioritization daemon (MSG_TRACE_SUBMIT).
- * Falls back to PPO MSG_SEED_QUERY or accept=1 if disconnected.
+ * Falls back to PPO MSG_SEED_QUERY or accept=1 if disconnected/missing.
  */
 uint8_t afl_custom_queue_get(mutator_state_t *data, const uint8_t *filename)
 {
     (void)filename;   /* Not used; seed is identified by queue index */
 
-    if (!data)
+    if (!data || !data->afl)
         return 1;
 
     /* 1. Primary: DL Seed Prioritization Daemon */
     if (ipc_client_is_connected(data->dl_ipc)) {
         uint32_t seed_id = data->afl->current_entry;
 
-        trace_begin(&data->trace_buf, seed_id);
-
-        if (data->afl->fsrv.trace_bits) {
-            size_t map_sz = data->afl->fsrv.map_size
-                            ? (size_t)data->afl->fsrv.map_size
-                            : AFL_BITMAP_BYTES;
-            trace_extract_from_bitmap(&data->trace_buf, data->afl->fsrv.trace_bits, map_sz);
-        }
-
         char trace_path[TRACE_PATH_MAX];
-        if (trace_flush(&data->trace_buf, trace_path, sizeof(trace_path))) {
+        snprintf(trace_path, sizeof(trace_path), "%s/%u.trace", TRACE_DIR, seed_id);
+
+        /* Hook lifecycle validation (DL-3):
+         * Ensure calibrated trace file exists and has valid header before scoring.
+         * If missing (e.g. cold start / dry-run initial seed), accept by default. */
+        struct stat st;
+        if (stat(trace_path, &st) == 0 && st.st_size >= (off_t)(2 * sizeof(uint32_t))) {
             struct trace_submit_msg sub_msg;
             memset(&sub_msg, 0, sizeof(sub_msg));
             sub_msg.type    = MSG_TRACE_SUBMIT;
@@ -191,6 +243,9 @@ uint8_t afl_custom_queue_get(mutator_state_t *data, const uint8_t *filename)
                 ipc_client_recv_trace_score(data->dl_ipc, &score_msg)) {
                 return score_msg.accept;
             }
+        } else {
+            /* Trace file not yet calibrated or missing: accept seed by default */
+            return 1;
         }
     }
 
@@ -235,12 +290,9 @@ size_t afl_custom_fuzz(mutator_state_t *data, uint8_t *buf, size_t buf_size,
     size_t cur_len = (buf_size > data->max_size) ? data->max_size : buf_size;
     memcpy(data->out_buf, buf, cur_len);
 
-    /* Replenish batch if exhausted */
-    if (data->action_idx >= data->action_count)
-        replenish_action_queue(data);
-
-    /* Consume next scheduled operator */
-    uint16_t chosen_op = data->action_queue[data->action_idx++];
+    /* Query PPO daemon synchronously for the single next scheduled operator */
+    uint16_t chosen_op = select_next_action(data);
+    data->last_action  = chosen_op;
 
     /* Update decay history for this operator */
     agg_update_history(&data->agg, chosen_op);

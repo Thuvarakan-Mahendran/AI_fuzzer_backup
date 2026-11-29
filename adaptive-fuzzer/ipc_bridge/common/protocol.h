@@ -10,7 +10,7 @@
  *
  * Message flow:
  *   C → Python : MSG_MUT_REQ    (192-D PPO state + deferred reward, 278 bytes)
- *   Python → C : MSG_MUT_RESP   (batch of operator IDs, 66 bytes)
+ *   Python → C : MSG_MUT_RESP   (single operator ID, 3 bytes)
  *   C → Python : MSG_SEED_QUERY (execution trace for seed prioritization, 2057 bytes)
  *   Python → C : MSG_SEED_VERD  (accept/skip verdict + Q-value, 6 bytes)
  */
@@ -27,9 +27,6 @@
 #define DL_SOCKET_PATH      "/tmp/afl_dl_bridge.sock"
 #define TRACE_PATH_MAX      256
 
-/* Maximum batch size for operator scheduling */
-#define MUT_BATCH_MAX  32
-
 /* Maximum trace steps in a seed query */
 #define TRACE_STEPS_MAX 512
 
@@ -38,7 +35,7 @@
  * ------------------------------------------------------------------------- */
 typedef enum {
     MSG_MUT_REQ      = 0x01,   /* C → Python: PPO state + deferred reward   */
-    MSG_MUT_RESP     = 0x02,   /* Python → C: scheduled operator ID batch   */
+    MSG_MUT_RESP     = 0x02,   /* Python → C: scheduled operator ID         */
     MSG_SEED_QUERY   = 0x03,   /* C → Python: execution trace for DL scorer */
     MSG_SEED_VERD    = 0x04,   /* Python → C: seed prioritization verdict   */
     MSG_TRACE_SUBMIT = 0x05,   /* C → Python: seed_id + trace path          */
@@ -147,16 +144,15 @@ struct mut_request_msg {
 } __attribute__((packed));
 
 /* -------------------------------------------------------------------------
- * MSG_MUT_RESP – Python → C
+ * MSG_MUT_RESP – Python → C (Single-step action response)
  *
- * Python PPO agent replies with a batch of k operator IDs to be consumed
- * one at a time by successive afl_custom_fuzz() invocations.
- * Total size: 1 + 1 + (32 * 2) = 66 bytes.
+ * Python PPO agent replies with a single scheduled operator ID to be applied
+ * to the seed for the current execution.
+ * Total size: 1 + 2 = 3 bytes.
  * ------------------------------------------------------------------------- */
 struct mut_response_msg {
-    uint8_t  type;                    /* MSG_MUT_RESP (0x02)                  */
-    uint8_t  count;                   /* Number of valid entries in actions[] */
-    uint16_t actions[MUT_BATCH_MAX];  /* Operator IDs (mutator_op_t values)   */
+    uint8_t  type;    /* MSG_MUT_RESP (0x02)                        */
+    uint16_t action;  /* Selected Operator ID (mutator_op_t value)  */
 } __attribute__((packed));
 
 #endif /* PROTOCOL_H */

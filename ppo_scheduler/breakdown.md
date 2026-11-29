@@ -493,3 +493,184 @@ These are observations only. No code was changed.
 | **F9** | Low | `ppo_daemon.py` | `handle_client` runs inline in the accept loop, so only one AFL++ instance can be served at a time. `MSG_SEED_QUERY` is a constant stub (`0.85`, accept). `BackgroundTrainer.submit` silently drops a rollout when 4 are already queued. |
 | **F10** | Low | `state_preprocessor.py` | `RunningNormalizer` initialises `M2` to ones, a prior variance of 1, so early std values are inflated. In the live path, 50 of the 64 continuous features are always 0, which normalises to 0 and wastes input width. |
 | **F11** | Low | `agent.py` | `CHECKPOINT_VERSION` is saved but never checked in `load`. The saved `config` is not compared to the live config except for `state_dim` and `action_dim`. |
+
+---
+
+# Codebase-Only Analysis: Mock Environment & Mock Testing vs. Live Fuzzing Execution
+
+> **Methodology Note:** Every classification, call-graph edge, and behavioral observation below is derived **strictly from direct source-code inspection** of the Python modules in [`ppo_scheduler/`](file:///home/captainalan2/Research/ppo_scheduler) (and their direct IPC/launcher counterparts in [`socket_server.py`](file:///home/captainalan2/Research/adaptive-fuzzer/ipc_bridge/server_python/socket_server.py), [`aggregator.c`](file:///home/captainalan2/Research/adaptive-fuzzer/c_mutator/aggregator.c), [`run_campaign.sh`](file:///home/captainalan2/Research/adaptive-fuzzer/scripts/run_campaign.sh), and [`run_ppo_daemon.sh`](file:///home/captainalan2/Research/adaptive-fuzzer/scripts/run_ppo_daemon.sh)), without relying on any existing Markdown documentation.
+
+---
+
+## 1. Architectural Split Overview
+
+Inspecting the actual `import` statements and entrypoints across all **19 Python files** in [`ppo_scheduler/`](file:///home/captainalan2/Research/ppo_scheduler) (11 top-level modules and 8 files in [`tests/`](file:///home/captainalan2/Research/ppo_scheduler/tests)) reveals **two completely separate execution pipelines** built around a **shared core PPO library**:
+
+1. **Mock / Offline Simulation & Manual-Data Testing Pipeline** — Driven by [`environment.py`](file:///home/captainalan2/Research/ppo_scheduler/environment.py) (`MockMutationEnvironment`), [`train.py`](file:///home/captainalan2/Research/ppo_scheduler/train.py), [`evaluate.py`](file:///home/captainalan2/Research/ppo_scheduler/evaluate.py), and the [`tests/`](file:///home/captainalan2/Research/ppo_scheduler/tests) suite. Feeds synthetic/simulated transitions or hand-crafted manual NumPy/struct payloads to the PPO agent entirely in-process, with **zero AFL++ or UNIX socket involvement**.
+2. **Live Production Fuzzing Pipeline** — Driven exclusively by [`ppo_daemon.py`](file:///home/captainalan2/Research/ppo_scheduler/ppo_daemon.py) (launched by [`run_campaign.sh`](file:///home/captainalan2/Research/adaptive-fuzzer/scripts/run_campaign.sh#L136-L139) and [`run_ppo_daemon.sh`](file:///home/captainalan2/Research/adaptive-fuzzer/scripts/run_ppo_daemon.sh#L5)). Communicates over a `SOCK_SEQPACKET` UNIX domain socket (`/tmp/afl_ai_bridge.sock`) with the live AFL++ C custom mutator (`libmutator.so`) and runs PPO updates asynchronously on a background thread.
+3. **Shared Core PPO Agent Library** — [`agent.py`](file:///home/captainalan2/Research/ppo_scheduler/agent.py), [`networks.py`](file:///home/captainalan2/Research/ppo_scheduler/networks.py), [`losses.py`](file:///home/captainalan2/Research/ppo_scheduler/losses.py), [`buffer.py`](file:///home/captainalan2/Research/ppo_scheduler/buffer.py), [`config.py`](file:///home/captainalan2/Research/ppo_scheduler/config.py), [`state_preprocessor.py`](file:///home/captainalan2/Research/ppo_scheduler/state_preprocessor.py), and [`__init__.py`](file:///home/captainalan2/Research/ppo_scheduler/__init__.py). Imported by **both** mock and live pipelines—though source inspection reveals several specific classes, functions, and config fields inside these shared files that are **only ever called by the mock/test path** and remain unused in live execution.
+
+```mermaid
+flowchart TD
+    subgraph MOCK["Mock Environment & Mock/Unit Testing Only (Offline)"]
+        ENV["environment.py<br/>(MockMutationEnvironment)"]
+        TRAIN["train.py<br/>(Offline CLI Training Loop)"]
+        EVAL["evaluate.py<br/>(Offline CLI Checkpoint Eval)"]
+        TESTS_CORE["tests/test_environment.py<br/>tests/test_state.py<br/>tests/test_networks.py<br/>tests/test_buffer.py<br/>tests/test_gae.py<br/>tests/test_ppo_update.py"]
+        TEST_DAEMON["tests/test_ppo_daemon.py<br/>(MockConnection, MockTrainer,<br/>make_raw_mut_req)"]
+    end
+
+    subgraph SHARED["Shared Core PPO Modules (Used by Both Mock & Live)"]
+        AGENT["agent.py<br/>(PPOAgent)"]
+        NETS["networks.py<br/>(Actor, Critic)"]
+        LOSSES["losses.py<br/>(ppo_policy_loss, value_loss,<br/>entropy_loss, combined_loss)"]
+        BUF["buffer.py<br/>(RolloutBuffer)"]
+        CFG["config.py<br/>(PPOConfig)"]
+        PRE_SHARED["state_preprocessor.py [Lines 35-44, 152-357]<br/>(StatePreprocessor, RunningNormalizer, validate_state)"]
+        PRE_MOCK["state_preprocessor.py [Lines 50-146 — MOCK ONLY]<br/>(CoverageTracker, edge_to_bin, _murmur3_32)"]
+    end
+
+    subgraph LIVE["Live Fuzzing Execution Only (Production)"]
+        DAEMON["ppo_daemon.py<br/>(main, handle_client, decode_192d_state,<br/>BackgroundTrainer)"]
+        IPC["adaptive-fuzzer/ipc_bridge/<br/>socket_server.py (IPCServer)"]
+        AFL["Live AFL++ + C Mutator<br/>(mutator.c / aggregator.c)"]
+    end
+
+    TRAIN --> ENV
+    EVAL --> ENV
+    EVAL --> TRAIN
+    TESTS_CORE --> ENV
+    ENV --> PRE_MOCK
+
+    TRAIN --> AGENT
+    TRAIN --> BUF
+    EVAL --> AGENT
+    TESTS_CORE --> AGENT
+    TESTS_CORE --> BUF
+    TEST_DAEMON --> DAEMON
+
+    AFL <-->|"SOCK_SEQPACKET<br/>MSG_MUT_REQ / MSG_MUT_RESP"| IPC
+    IPC <--> DAEMON
+    DAEMON --> AGENT
+    DAEMON --> BUF
+    DAEMON --> CFG
+
+    AGENT --> NETS
+    AGENT --> LOSSES
+    AGENT --> PRE_SHARED
+    AGENT --> BUF
+    AGENT --> CFG
+```
+
+---
+
+## 2. File-by-File Classification Matrix
+
+| File in `ppo_scheduler/` | Execution Role | Data / Feedback Source | Used in Live Campaign? |
+|---|---|---|---|
+| [`environment.py`](file:///home/captainalan2/Research/ppo_scheduler/environment.py) | **Mock Environment Only** | Pseudo-random binomial edge simulation (`0..4096`), Bernoulli crash/novelty draws, hard-coded placeholder telemetry | **No** |
+| [`train.py`](file:///home/captainalan2/Research/ppo_scheduler/train.py) | **Mock Training CLI Only** | Synchronous `MockMutationEnvironment` rollouts (`ACTION_DIM=8` default) | **No** |
+| [`evaluate.py`](file:///home/captainalan2/Research/ppo_scheduler/evaluate.py) | **Mock Evaluation CLI Only** | Deterministic rollouts on `MockMutationEnvironment` (`rng_seed = SEED + 9999`) | **No** |
+| [`tests/__init__.py`](file:///home/captainalan2/Research/ppo_scheduler/tests/__init__.py) | **Test Suite Package** | N/A | **No** |
+| [`tests/test_environment.py`](file:///home/captainalan2/Research/ppo_scheduler/tests/test_environment.py) | **Mock Testing Only** | `MockMutationEnvironment` (`ACTION_DIM=4`, `max_steps=20`) | **No** |
+| [`tests/test_state.py`](file:///home/captainalan2/Research/ppo_scheduler/tests/test_state.py) | **Mock/Manual Testing Only** | Hand-crafted 192-D NumPy vectors (`make_valid_state()`) & manual `NaN`/`Inf`/shape corruptions | **No** |
+| [`tests/test_networks.py`](file:///home/captainalan2/Research/ppo_scheduler/tests/test_networks.py) | **Mock/Manual Testing Only** | Synthetic `torch.zeros` and `torch.randn` input tensors | **No** |
+| [`tests/test_buffer.py`](file:///home/captainalan2/Research/ppo_scheduler/tests/test_buffer.py) | **Mock/Manual Testing Only** | Hand-crafted 192-D states (`make_state()`) & synthetic transitions (`fill_buffer()`) | **No** |
+| [`tests/test_gae.py`](file:///home/captainalan2/Research/ppo_scheduler/tests/test_gae.py) | **Mock/Manual Testing Only** | Hard-coded manual reward/value lists (e.g., `[100.0, 0.0, 0.0, 0.0]`) + `make_state()` | **No** |
+| [`tests/test_ppo_update.py`](file:///home/captainalan2/Research/ppo_scheduler/tests/test_ppo_update.py) | **Mock/Manual Testing Only** | Hand-crafted 192-D states (`make_valid_state()`) & constant `1.0` rewards | **No** |
+| [`tests/test_ppo_daemon.py`](file:///home/captainalan2/Research/ppo_scheduler/tests/test_ppo_daemon.py) | **Mock IPC Testing Only** | `MockConnection` fake socket, `MockTrainer` stub, and manual `struct.pack` `MSG_MUT_REQ` frames (`make_raw_mut_req()`) | **No** (tests live handler offline) |
+| [`ppo_daemon.py`](file:///home/captainalan2/Research/ppo_scheduler/ppo_daemon.py) | **Live Execution Only** | Live `MSG_MUT_REQ` / `MSG_SEED_QUERY` packets from AFL++ C mutator over UNIX socket (`/tmp/afl_ai_bridge.sock`) | **Yes (Sole Live Entrypoint)** |
+| [`__init__.py`](file:///home/captainalan2/Research/ppo_scheduler/__init__.py) | **Shared Core Package** | Package root | **Yes** |
+| [`config.py`](file:///home/captainalan2/Research/ppo_scheduler/config.py) | **Shared Core (with Mock-Only Fields)** | Hyperparameter dataclass (`PPOConfig`); several fields only read by mock scripts | **Yes** (with `ACTION_DIM=14`) |
+| [`state_preprocessor.py`](file:///home/captainalan2/Research/ppo_scheduler/state_preprocessor.py) | **Hybrid: Shared + Mock-Only** | Validation & Welford normalization used in both; `CoverageTracker` & MurmurHash3 used **only** in mock env | **Partially** (lines 50–146 unused live) |
+| [`networks.py`](file:///home/captainalan2/Research/ppo_scheduler/networks.py) | **Shared Core** | 192-D normalized state tensors → `Actor` logits & `Critic` $V(s)$ | **Yes** |
+| [`losses.py`](file:///home/captainalan2/Research/ppo_scheduler/losses.py) | **Shared Core** | Clipped surrogate policy loss, value MSE loss, categorical entropy bonus | **Yes** |
+| [`buffer.py`](file:///home/captainalan2/Research/ppo_scheduler/buffer.py) | **Shared Core (1 Test-Only Method)** | Stores `ROLLOUT_LENGTH` transitions & computes GAE (`get_minibatches()` only called in tests) | **Yes** |
+| [`agent.py`](file:///home/captainalan2/Research/ppo_scheduler/agent.py) | **Shared Core** | Wraps `Actor`, `Critic`, `StatePreprocessor`, Adam optimizers, `select_action()`, `update()`, `save()`, `load()` | **Yes** |
+
+---
+
+## 3. Detailed Codebase Breakdown by Role
+
+### 3.1 Mock Environment & Offline Simulation Files (Never Used Live)
+
+1. **[`environment.py`](file:///home/captainalan2/Research/ppo_scheduler/environment.py#L72-L306) (`MockMutationEnvironment`)**
+   - Serves as an in-memory, deterministic stand-in for AFL++ with no process execution, shared memory, or socket I/O.
+   - Defines static per-operator probability lookup tables ([`_COVERAGE_PROB`, `_CRASH_PROB`, `_NOVELTY_PROB`](file:///home/captainalan2/Research/ppo_scheduler/environment.py#L64-L69)) across 16 operator slots so synthetic operators exhibit distinct coverage/crash yields (e.g., indices `3` and `7` have elevated crash probabilities `0.05` and `0.04`).
+   - On `step(action)` ([lines 140–233](file:///home/captainalan2/Research/ppo_scheduler/environment.py#L140-L233)):
+     - Draws `binomial(20, cov_p)` random edge IDs in `[0, 4096)` and feeds them into `CoverageTracker` (imported from [`state_preprocessor.py`](file:///home/captainalan2/Research/ppo_scheduler/state_preprocessor.py#L101-L146)).
+     - Samples synthetic crash (`i_crash`) and novelty (`i_novelty`) indicators and computes `reward = delta_coverage + LAMBDA_CRASH * i_crash + LAMBDA_NOVELTY * i_novelty`.
+     - Updates internal EMA arrays (`_usage`, `_success`) and builds a synthetic 192-D state vector (`_build_state()`, `_build_telemetry()`), filling unsimulated telemetry slots with fixed constants (`TELEM_EXEC_RATE = 0.5`, `TELEM_SEED_ENERGY = 0.5`, `TELEM_TIMEOUT_RATE = 0.0`, `TELEM_TIME_SINCE_CRASH = 0.5`, `TELEM_AVG_EXEC_TIME = 0.3`, `TELEM_SEED_AGE = 0.5`).
+
+2. **[`train.py`](file:///home/captainalan2/Research/ppo_scheduler/train.py#L63-L185)**
+   - Standalone CLI entrypoint (`python -m ppo_scheduler.train`) for training `PPOAgent` strictly against `MockMutationEnvironment` ([line 79](file:///home/captainalan2/Research/ppo_scheduler/train.py#L79)).
+   - Defaults to `--action_dim 8` ([line 170](file:///home/captainalan2/Research/ppo_scheduler/train.py#L170))—which differs from the 14 mutation operators used in live fuzzing—so checkpoints produced with default `train.py` flags cannot be loaded into [`ppo_daemon.py`](file:///home/captainalan2/Research/ppo_scheduler/ppo_daemon.py#L225) without a `ValueError` on `ACTION_DIM` ([`agent.py:270-274`](file:///home/captainalan2/Research/ppo_scheduler/agent.py#L270-L274)) unless `--action_dim 14` is explicitly passed.
+   - Runs **synchronous** rollouts: when `buffer.is_full()` is reached, `agent.update(buffer)` runs inline on the main thread, and checkpoints are written every 50 rollouts to `checkpoints/step_XXXX.pt`.
+
+3. **[`evaluate.py`](file:///home/captainalan2/Research/ppo_scheduler/evaluate.py#L26-L126)**
+   - Standalone CLI entrypoint (`python -m ppo_scheduler.evaluate --checkpoint ...`) that loads a saved checkpoint, freezes `StatePreprocessor` via `eval_mode()`, and evaluates `agent.select_action(state, deterministic=True)` exclusively against `MockMutationEnvironment(config, rng_seed=config.SEED + 9999)` ([line 57](file:///home/captainalan2/Research/ppo_scheduler/evaluate.py#L57)).
+   - Imports `seed_everything` from [`train.py`](file:///home/captainalan2/Research/ppo_scheduler/train.py#L45-L56). Never interacts with live fuzzing targets.
+
+---
+
+### 3.2 Manual-Data & Mock-Object Test Suite (`tests/`)
+
+All files in [`tests/`](file:///home/captainalan2/Research/ppo_scheduler/tests) feed manual sample vectors or mock objects to validate agent components offline:
+
+- **Manual 192-D State & Tensor Fixtures** ([`test_state.py`](file:///home/captainalan2/Research/ppo_scheduler/tests/test_state.py#L19-L31), [`test_buffer.py`](file:///home/captainalan2/Research/ppo_scheduler/tests/test_buffer.py#L18-L37), [`test_gae.py`](file:///home/captainalan2/Research/ppo_scheduler/tests/test_gae.py#L13-L36), [`test_ppo_update.py`](file:///home/captainalan2/Research/ppo_scheduler/tests/test_ppo_update.py#L24-L41), [`test_networks.py`](file:///home/captainalan2/Research/ppo_scheduler/tests/test_networks.py#L17-L75)):
+  - Construct synthetic 192-D NumPy arrays manually (`make_valid_state()` / `make_state()` setting e.g. `s[0:10] = 1.0`, `s[128] = 0.5`, `s[162] = 1.0`, `s[176:192] = 0.3`) and synthetic reward sequences to test validation constraints, network forward passes, GAE math, and PPO weight updates in isolation.
+- **Mock Environment Integration** ([`test_environment.py`](file:///home/captainalan2/Research/ppo_scheduler/tests/test_environment.py#L19-L111)):
+  - Exercises `MockMutationEnvironment.reset()` and `step()` to verify deterministic seeding, reward equation consistency, and 192-D binary/one-hot state invariants.
+- **Mock IPC Harness for the Live Daemon** ([`test_ppo_daemon.py`](file:///home/captainalan2/Research/ppo_scheduler/tests/test_ppo_daemon.py#L24-L111)):
+  - Imports `decode_192d_state` and `handle_client` from [`ppo_daemon.py`](file:///home/captainalan2/Research/ppo_scheduler/ppo_daemon.py), but replaces both the OS socket and background thread with manual test doubles:
+    - `MockConnection` ([lines 24–42](file:///home/captainalan2/Research/ppo_scheduler/tests/test_ppo_daemon.py#L24-L42)): Pops pre-built byte payloads from a Python list on `recv()` and appends outgoing packets to `self.responses` on `send()`.
+    - `make_raw_mut_req()` ([lines 45–51](file:///home/captainalan2/Research/ppo_scheduler/tests/test_ppo_daemon.py#L45-L51)): Packs manual `0xAA` coverage bytes and synthetic 64-float history arrays into binary `MSG_MUT_REQ` frames via `struct.pack`.
+    - `MockTrainer` ([lines 93–98](file:///home/captainalan2/Research/ppo_scheduler/tests/test_ppo_daemon.py#L93-L98)): Captures submitted `RolloutBuffer` instances synchronously after 129 simulated requests (128 transitions) without spawning `BackgroundTrainer`'s worker thread.
+
+---
+
+### 3.3 Live Fuzzing Execution File (`ppo_daemon.py`)
+
+[`ppo_daemon.py`](file:///home/captainalan2/Research/ppo_scheduler/ppo_daemon.py) is the **sole module in `ppo_scheduler/` that runs in live campaigns** (invoked directly by [`run_campaign.sh`](file:///home/captainalan2/Research/adaptive-fuzzer/scripts/run_campaign.sh#L136-L139) and [`run_ppo_daemon.sh`](file:///home/captainalan2/Research/adaptive-fuzzer/scripts/run_ppo_daemon.sh#L5)):
+
+1. **IPC Transport Binding:** Imports `IPCServer`, `unpack_mut_req`, `pack_mut_resp`, and `TOTAL_OPERATORS` (`14`) from [`socket_server.py`](file:///home/captainalan2/Research/adaptive-fuzzer/ipc_bridge/server_python/socket_server.py) and listens on `/tmp/afl_ai_bridge.sock`.
+2. **Live Binary State Decoding (`decode_192d_state`, [lines 104–115](file:///home/captainalan2/Research/ppo_scheduler/ppo_daemon.py#L104-L115)):**
+   - Unpacks the 16-byte `coverage_vec` sent by the C mutator ([`aggregator.c:agg_build_mut_request`](file:///home/captainalan2/Research/adaptive-fuzzer/c_mutator/aggregator.c#L163-L183)) via `np.unpackbits` into 128 binary floats (`state[0:128]`), concatenates the 64-float `history_vec` (`state[128:192]`), and defensively zeroes `hist[32:48]` (`last_op`) if it is not a valid one-hot within `[0, action_dim)` so `StatePreprocessor.validate()` will not raise during live fuzzing.
+3. **Delayed Single-Step Credit Assignment (`handle_client`, [lines 118–204](file:///home/captainalan2/Research/ppo_scheduler/ppo_daemon.py#L118-L204)):**
+   - Unlike the mock loop in `train.py` (where `env.step(action)` returns `(next_state, reward, done)` immediately), live AFL++ executes mutations *after* receiving `MSG_MUT_RESP`. Therefore, `handle_client` caches `(last_state, last_action, last_log_prob, last_value)` and pushes the transition to `RolloutBuffer` on the **subsequent** `MSG_MUT_REQ` using `deferred_reward` and `done=(queue_cur_changed == 1)`.
+   - Also handles fallback `MSG_SEED_QUERY` messages ([lines 190–194](file:///home/captainalan2/Research/ppo_scheduler/ppo_daemon.py#L190-L194)) by returning a static `pack_seed_verd(q_value=0.85, accept=1)`.
+4. **Non-Blocking Asynchronous Optimization (`BackgroundTrainer`, [lines 60–101](file:///home/captainalan2/Research/ppo_scheduler/ppo_daemon.py#L60-L101)):**
+   - When `RolloutBuffer` reaches 128 transitions, `handle_client` enqueues it to `BackgroundTrainer` (`queue.Queue(maxsize=4)`) and allocates a fresh `RolloutBuffer(config)` so socket responses stay sub-millisecond while PyTorch backpropagation runs on a daemon thread (unless `--no-train` is passed for live inference-only mode).
+
+---
+
+### 3.4 Shared Core Modules & Subtle Intra-File Divergences
+
+While [`agent.py`](file:///home/captainalan2/Research/ppo_scheduler/agent.py), [`networks.py`](file:///home/captainalan2/Research/ppo_scheduler/networks.py), [`losses.py`](file:///home/captainalan2/Research/ppo_scheduler/losses.py), [`buffer.py`](file:///home/captainalan2/Research/ppo_scheduler/buffer.py), [`config.py`](file:///home/captainalan2/Research/ppo_scheduler/config.py), and [`state_preprocessor.py`](file:///home/captainalan2/Research/ppo_scheduler/state_preprocessor.py) are imported by both mock and live paths, source inspection exposes **four critical intra-file distinctions**:
+
+1. **Half of [`state_preprocessor.py`](file:///home/captainalan2/Research/ppo_scheduler/state_preprocessor.py) is Mock-Only:**
+   - **Shared (Live + Mock):** `StatePreprocessor`, `RunningNormalizer`, `validate_state()`, and slice constants ([lines 35–44, 152–357](file:///home/captainalan2/Research/ppo_scheduler/state_preprocessor.py#L152-L357)) run on every `PPOAgent.select_action()` and `PPOAgent.update()` call in both mock and live modes (`PPOAgent.__init__` instantiates `StatePreprocessor(config)` by default at [`agent.py:57`](file:///home/captainalan2/Research/ppo_scheduler/agent.py#L57)).
+   - **Mock-Only (Unused Live):** `_murmur3_32()`, `edge_to_bin()`, and `CoverageTracker` ([lines 50–146](file:///home/captainalan2/Research/ppo_scheduler/state_preprocessor.py#L50-L146)) are **only imported by [`environment.py`](file:///home/captainalan2/Research/ppo_scheduler/environment.py#L34-L37)**. In live fuzzing, coverage bit-folding is performed in C by [`agg_fold_bitmap()`](file:///home/captainalan2/Research/adaptive-fuzzer/c_mutator/aggregator.c#L43-L56) using simple modulo projection (`i % 128`) over `trace_bits`, bypassing `CoverageTracker` and MurmurHash3 completely.
+2. **Mock-Only Fields Inside [`config.py`](file:///home/captainalan2/Research/ppo_scheduler/config.py) (`PPOConfig`):**
+   - `LAMBDA_CRASH` (`10.0`), `LAMBDA_NOVELTY` (`1.0`), and `COVERAGE_WINDOW` (`100`) ([lines 75–84](file:///home/captainalan2/Research/ppo_scheduler/config.py#L75-L84)) are **never read by `ppo_daemon.py`**; in live mode, reward computation (`agg_compute_reward`) and bitmap folding happen in C ([`aggregator.c:21-23`](file:///home/captainalan2/Research/adaptive-fuzzer/c_mutator/aggregator.c#L21-L23)). In Python, those `PPOConfig` attributes are only read by `MockMutationEnvironment`.
+   - `LOG_INTERVAL` and `CHECKPOINT_DIR` ([lines 89–96](file:///home/captainalan2/Research/ppo_scheduler/config.py#L89-L96)) are only read by [`train.py`](file:///home/captainalan2/Research/ppo_scheduler/train.py#L133-L158); `ppo_daemon.py` uses its `--checkpoint` CLI argument on `SIGINT`/`SIGTERM` shutdown.
+   - `ACTION_DIM` defaults to `8` in `PPOConfig` ([line 32](file:///home/captainalan2/Research/ppo_scheduler/config.py#L32)) (used by mock `train.py` and `evaluate.py`), whereas live `ppo_daemon.py` explicitly overrides `ACTION_DIM=TOTAL_OPERATORS` (`14`) ([line 225](file:///home/captainalan2/Research/ppo_scheduler/ppo_daemon.py#L225)).
+3. **`RolloutBuffer.get_minibatches()` in [`buffer.py`](file:///home/captainalan2/Research/ppo_scheduler/buffer.py#L150-L204) is Test-Only:**
+   - Although `RolloutBuffer` (`add`, `is_full`, `compute_returns_and_advantages`, `clear`) is used in both mock and live training, `get_minibatches()` is **only called in [`tests/test_buffer.py:115`](file:///home/captainalan2/Research/ppo_scheduler/tests/test_buffer.py#L115)**. [`PPOAgent.update()`](file:///home/captainalan2/Research/ppo_scheduler/agent.py#L171-L225) bypasses `get_minibatches()` so it can normalize raw `buffer._states` via `_norm_batch()` before running its own `np.random.permutation(n)` minibatch loop.
+4. **Live Logging Key Mismatch Between [`ppo_daemon.py`](file:///home/captainalan2/Research/ppo_scheduler/ppo_daemon.py#L91) and [`agent.py`](file:///home/captainalan2/Research/ppo_scheduler/agent.py#L224):**
+   - `PPOAgent.update()` returns dictionary keys `{"policy_loss", "value_loss", "entropy", "total_loss"}` (consumed properly by mock `train.py`), whereas `BackgroundTrainer._worker_loop()` in `ppo_daemon.py` queries `metrics.get("combined_loss", 0.0)`, causing live background update logs to always display `Loss: 0.0000`.
+
+---
+
+## 4. Side-by-Side Comparison: Mock Setup vs. Live Setup
+
+| Dimension | Mock Environment & Mock Testing (`environment.py`, `train.py`, `evaluate.py`, `tests/*`) | Live Execution (`ppo_daemon.py` + AFL++ C Mutator) |
+|---|---|---|
+| **Process & Transport** | Single Python process; direct method calls (`env.reset()`, `env.step(action)`) or `MockConnection` list | Multi-process IPC over UNIX `SOCK_SEQPACKET` (`/tmp/afl_ai_bridge.sock`) via `IPCServer` |
+| **128-D Coverage Vector (`state[0:128]`)** | Simulated edge IDs hashed via MurmurHash3 (`_murmur3_32` / `edge_to_bin`) over a 100-step rolling `CoverageTracker` window | AFL++ `trace_bits` folded in C via modulo `i % 128` (`agg_fold_bitmap`), sent as 16 bytes, unpacked via `np.unpackbits` |
+| **64-D History & Telemetry (`state[128:192]`)** | Simulated in `MockMutationEnvironment` (`_usage`, `_success`, `_last_op`, plus hard-coded telemetry placeholders like `0.5`, `0.3`) | Copied verbatim from C `agg->history[64]` in `MSG_MUT_REQ`; `last_op` slice sanitized in `decode_192d_state()` |
+| **Reward Calculation** | Computed in Python inside `MockMutationEnvironment.step()` using `PPOConfig.LAMBDA_CRASH` & `LAMBDA_NOVELTY` | Computed in C (`agg_compute_reward` in `aggregator.c`) and delivered on the next request as `deferred_reward` |
+| **Transition Timing** | Immediate synchronous tuple `(state, action, reward, next_state, done)` on each `step()` | Delayed by 1 step: `(last_state, last_action)` paired with next request's `(deferred_reward, state, queue_cur_changed)` |
+| **Action Space (`ACTION_DIM`)** | Defaults to `8` in `PPOConfig`, `train.py`, `evaluate.py` (`2`, `4`, or `8` in unit tests; `14` in `test_ppo_daemon.py`) | Hard-configured to `TOTAL_OPERATORS = 14` in `ppo_daemon.py` |
+| **PPO Optimization Concurrency** | Synchronous inline `agent.update(buffer)` (blocks rollout loop during epochs) | Asynchronous `BackgroundTrainer` thread reading from `queue.Queue(maxsize=4)` (never blocks IPC responses) |
+| **Inference-Only / Evaluation Mode** | `evaluate.py`: `deterministic=True` (`argmax` over `Categorical.probs`) with `preprocessor.eval_mode()` | `ppo_daemon.py --no-train`: disables `BackgroundTrainer`, but still samples stochastically (`deterministic=False`) |

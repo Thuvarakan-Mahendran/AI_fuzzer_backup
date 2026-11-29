@@ -85,9 +85,8 @@ int main(int argc, char **argv)
     int recv_ok = ipc_client_recv_mut_resp(client, &mut_resp);
     assert(recv_ok == 1);
     assert(mut_resp.type == MSG_MUT_RESP);
-    assert(mut_resp.count > 0 && mut_resp.count <= MUT_BATCH_MAX);
-    printf("[PASS] MSG_MUT_REQ round-trip passed (count=%d, op0=%d).\n",
-           mut_resp.count, mut_resp.actions[0]);
+    assert(mut_resp.action < 14);
+    printf("[PASS] MSG_MUT_REQ round-trip passed (op=%d).\n", mut_resp.action);
 
     /* 3. Single MSG_SEED_QUERY / MSG_SEED_VERD functional test */
     struct seed_query_msg query;
