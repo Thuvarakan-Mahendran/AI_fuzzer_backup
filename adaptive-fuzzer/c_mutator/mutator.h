@@ -22,19 +22,24 @@
  * Increase if targeting larger protocols. */
 #define MUTATOR_MAX_SIZE 256
 
+/* Default receive timeout (ms) for synchronous PPO updates (PPO-5 & PPO-6 Step 4).
+ * Overridable at runtime via AFL_PPO_TIMEOUT_MS environment variable. */
+#define PPO_IPC_TIMEOUT_MS 10000
+
 /* -------------------------------------------------------------------------
  * mutator_state_t – Persistent per-campaign mutator state
  * ------------------------------------------------------------------------- */
 typedef struct {
-    afl_state_t   *afl;         /* Pointer to live AFL++ state (not owned)   */
-    aggregator_t   agg;         /* Feedback aggregator (snapshot + history)  */
-    ipc_client_t  *ipc;         /* Decoupled IPC client handle for PPO       */
-    ipc_client_t  *dl_ipc;      /* Decoupled IPC client handle for DL daemon */
-    trace_buffer_t trace_buf;   /* Buffer for storing execution traces       */
+    afl_state_t   *afl;                /* Pointer to live AFL++ state (not owned)   */
+    aggregator_t   agg;                /* Feedback aggregator (snapshot + history)  */
+    ipc_client_t  *ipc;                /* Decoupled IPC client handle for PPO       */
+    ipc_client_t  *dl_ipc;             /* Decoupled IPC client handle for DL daemon */
+    trace_buffer_t trace_buf;          /* Buffer for storing execution traces       */
 
-    uint8_t       *out_buf;     /* Heap buffer for the mutated output frame  */
-    size_t         max_size;    /* Hard cap on output size (MUTATOR_MAX_SIZE)*/
-    uint16_t       last_action; /* Last scheduled and applied operator ID    */
+    uint8_t       *out_buf;            /* Heap buffer for the mutated output frame  */
+    size_t         max_size;           /* Hard cap on output size (MUTATOR_MAX_SIZE)*/
+    uint16_t       last_action;        /* Last scheduled and applied operator ID    */
+    uint8_t        has_pending_action; /* 1 once at least one mutation was scheduled*/
 } mutator_state_t;
 
 /* -------------------------------------------------------------------------

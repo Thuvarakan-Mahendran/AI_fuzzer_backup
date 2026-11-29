@@ -33,7 +33,7 @@ import torch
 
 from ppo_scheduler.agent import PPOAgent
 from ppo_scheduler.buffer import RolloutBuffer
-from ppo_scheduler.config import PPOConfig
+from ppo_scheduler.config import DEFAULT_ACTION_DIM, PPOConfig
 from ppo_scheduler.environment import MockMutationEnvironment
 from ppo_scheduler.state_preprocessor import StatePreprocessor
 
@@ -78,7 +78,7 @@ def train(config: PPOConfig, num_rollouts: int = 100) -> None:
 
     env    = MockMutationEnvironment(config, rng_seed=config.SEED)
     agent  = PPOAgent(config, preprocessor)
-    buffer = RolloutBuffer(config, device=device)
+    buffer = RolloutBuffer(config, device=device, states_normalized=True)
 
     # Logging accumulators
     ep_rewards:     Deque[float] = deque(maxlen=20)
@@ -96,16 +96,20 @@ def train(config: PPOConfig, num_rollouts: int = 100) -> None:
     for rollout_idx in range(num_rollouts):
         for _step in range(config.ROLLOUT_LENGTH):
             action, log_prob, value = agent.select_action(state)
+            norm_state = agent.last_normalized_state
             next_state, reward, done, info = env.step(action)
+            norm_next_state = agent.normalize_state(next_state, record_stats=False)
 
             buffer.add(
-                state      = state,
-                action     = action,
-                reward     = reward,
-                done       = done,
-                value      = value,
-                log_prob   = log_prob,
-                next_state = next_state,
+                state              = norm_state,
+                action             = action,
+                reward             = reward,
+                done               = done,
+                value              = value,
+                log_prob           = log_prob,
+                next_state         = norm_next_state,
+                policy_version     = agent.policy_version,
+                normalizer_version = agent.normalizer_version,
             )
 
             # Track episode stats
@@ -154,8 +158,8 @@ def train(config: PPOConfig, num_rollouts: int = 100) -> None:
                 config.CHECKPOINT_DIR, f"step_{rollout_idx+1:04d}.pt"
             )
             os.makedirs(config.CHECKPOINT_DIR, exist_ok=True)
-            agent.save(ckpt_path)
-            print(f"[train] Checkpoint saved → {ckpt_path}")
+            agent.save(ckpt_path, environment="mock")
+            print(f"[train] Mock checkpoint saved → {ckpt_path}")
 
     print("[train] Training complete.")
 
@@ -165,12 +169,12 @@ def train(config: PPOConfig, num_rollouts: int = 100) -> None:
 # ---------------------------------------------------------------------------
 
 def parse_args() -> argparse.Namespace:
-    p = argparse.ArgumentParser(description="PPO mutation-strategy scheduler training")
+    p = argparse.ArgumentParser(description="PPO mutation-strategy scheduler mock training")
     p.add_argument("--num_rollouts", type=int, default=100)
-    p.add_argument("--action_dim",   type=int, default=8)
+    p.add_argument("--action_dim",   type=int, default=DEFAULT_ACTION_DIM)
     p.add_argument("--seed",         type=int, default=42)
     p.add_argument("--log_interval", type=int, default=10)
-    p.add_argument("--checkpoint_dir", type=str, default="checkpoints")
+    p.add_argument("--checkpoint_dir", type=str, default="mock_checkpoints")
     return p.parse_args()
 
 

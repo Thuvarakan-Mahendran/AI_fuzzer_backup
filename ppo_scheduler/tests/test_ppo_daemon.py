@@ -1,20 +1,31 @@
 """
-tests/test_ppo_daemon.py – Unit tests for PPO daemon and single-step MDP execution.
+tests/test_ppo_daemon.py – Unit tests for synchronous PPO daemon, telemetry CSVs,
+                           1,280-step operator monitoring, and periodic checkpoints.
 """
 
+import csv
+import json
 import os
 import struct
+import threading
+
 import numpy as np
 import pytest
 
-from ppo_scheduler.config import PPOConfig
 from ppo_scheduler.agent import PPOAgent
-from ppo_scheduler.buffer import RolloutBuffer
-from ppo_scheduler.ppo_daemon import BackgroundTrainer, decode_192d_state, handle_client
+from ppo_scheduler.config import PPOConfig
+from ppo_scheduler.plot_metrics import generate_training_dynamics_plot
+from ppo_scheduler.ppo_daemon import (
+    MONITOR_WINDOW_DECISIONS,
+    PPOMetricsRecorder,
+    PeriodicCheckpointManager,
+    decode_192d_state,
+    handle_client,
+    validate_update_metrics,
+)
 from server_python.socket_server import (
     MSG_MUT_REQ,
     MSG_MUT_RESP,
-    MSG_SEED_QUERY,
     MUT_REQ_FMT,
     MUT_RESP_SIZE,
     unpack_mut_resp,
@@ -22,7 +33,7 @@ from server_python.socket_server import (
 
 
 class MockConnection:
-    """Mock socket connection for testing handle_client."""
+    """In-memory mock socket connection for testing handle_client deterministically."""
 
     def __init__(self, requests):
         self.requests = list(requests)
@@ -42,13 +53,31 @@ class MockConnection:
         self.closed = True
 
 
-def make_raw_mut_req(reward=0.1, queue_cur_changed=0):
-    """Build a raw binary MSG_MUT_REQ datagram."""
+def make_raw_mut_req(
+    reward=0.1,
+    queue_cur_changed=0,
+    delta_edges=0,
+    found_crash=0,
+    last_op=2,
+):
+    """Build a 283-byte binary MSG_MUT_REQ datagram."""
     cov = bytes([0xAA] * 16)  # 16 bytes = 128 bits
     hist = [0.0] * 64
-    hist[0] = 0.5  # usage
-    hist[32 + 2] = 1.0  # last_op = 2
-    return struct.pack(MUT_REQ_FMT, MSG_MUT_REQ, reward, cov, *hist, queue_cur_changed)
+    hist[0] = 0.05  # bounded usage EMA
+    hist[16] = 0.02  # success EMA
+    if last_op is not None and 0 <= last_op < 14:
+        hist[32 + last_op] = 1.0
+    hist[48] = 0.1  # telemetry cov density
+    return struct.pack(
+        MUT_REQ_FMT,
+        MSG_MUT_REQ,
+        float(reward),
+        cov,
+        *hist,
+        int(queue_cur_changed),
+        int(delta_edges),
+        int(found_crash),
+    )
 
 
 def test_decode_192d_state():
@@ -58,54 +87,186 @@ def test_decode_192d_state():
 
     assert state.shape == (192,)
     assert state.dtype == np.float32
-    # np.unpackbits unpacks MSB to LSB: 0x01 -> [0, 0, 0, 0, 0, 0, 0, 1]
     assert state[7] == 1.0
     assert np.all(state[128:] == 0.0)
 
 
-def test_handle_client_single_step_response():
-    config = PPOConfig(ACTION_DIM=14, ROLLOUT_LENGTH=128)
+def test_validate_update_metrics_rejects_missing_or_nan():
+    valid = {
+        "policy_loss": -0.02,
+        "value_loss": 0.45,
+        "entropy": 2.51,
+        "total_loss": 0.18,
+    }
+    validate_update_metrics(valid)
+
+    with pytest.raises(KeyError):
+        validate_update_metrics({"policy_loss": 0.0, "value_loss": 0.1, "entropy": 2.0})
+
+    with pytest.raises(ValueError):
+        bad = dict(valid)
+        bad["total_loss"] = float("nan")
+        validate_update_metrics(bad)
+
+
+def test_handle_client_single_step_inference_only():
+    config = PPOConfig(ACTION_DIM=14, ROLLOUT_LENGTH=128, DEVICE="cpu")
     agent = PPOAgent(config)
 
-    # 3 consecutive mutation requests
-    req1 = make_raw_mut_req(reward=0.0)
-    req2 = make_raw_mut_req(reward=0.25)
-    req3 = make_raw_mut_req(reward=0.50)
-
-    conn = MockConnection([req1, req2, req3])
-    handle_client(conn, agent, config, trainer=None, verbose=False)
+    reqs = [make_raw_mut_req(reward=0.0), make_raw_mut_req(reward=0.25), make_raw_mut_req(reward=0.50)]
+    conn = MockConnection(reqs)
+    summary = handle_client(conn, agent, config, enable_training=False, verbose=False)
 
     assert conn.closed
     assert len(conn.responses) == 3
+    assert summary["completed_rollouts"] == 0
+    assert agent.policy_version == 0
 
     for resp in conn.responses:
-        assert len(resp) == MUT_RESP_SIZE  # Strictly 3 bytes
+        assert len(resp) == MUT_RESP_SIZE
         unpacked = unpack_mut_resp(resp)
         assert unpacked["msg_type"] == MSG_MUT_RESP
         assert 0 <= unpacked["action"] < 14
 
 
-def test_handle_client_rollout_submission():
-    # Test that exactly 128 transitions trigger buffer submission
-    config = PPOConfig(ACTION_DIM=14, ROLLOUT_LENGTH=128)
+def test_synchronous_rollout_update_csv_and_plot(tmp_path):
+    """129 requests complete 1 synchronous 128-step rollout before issuing action #129 (PPO-5/6/8)."""
+    config = PPOConfig(
+        ACTION_DIM=14,
+        ROLLOUT_LENGTH=128,
+        PPO_EPOCHS=4,
+        MINIBATCH_SIZE=32,
+        ENABLE_KL_EARLY_STOPPING=False,
+        DEVICE="cpu",
+    )
     agent = PPOAgent(config)
+    recorder = PPOMetricsRecorder(str(tmp_path / "metrics"))
 
-    class MockTrainer:
-        def __init__(self):
-            self.submissions = []
-
-        def submit(self, buf):
-            self.submissions.append(buf)
-
-    trainer = MockTrainer()
-    # Provide 129 requests to fill 128 transitions (since first request only sets last_state)
-    reqs = [make_raw_mut_req(reward=0.1) for _ in range(129)]
+    reqs = [
+        make_raw_mut_req(reward=float(i % 3), delta_edges=(i % 2), found_crash=0)
+        for i in range(129)
+    ]
     conn = MockConnection(reqs)
-
-    handle_client(conn, agent, config, trainer=trainer, verbose=False)
+    summary = handle_client(
+        conn,
+        agent,
+        config,
+        enable_training=True,
+        metrics_recorder=recorder,
+    )
 
     assert len(conn.responses) == 129
-    assert len(trainer.submissions) == 1
-    submitted_buf = trainer.submissions[0]
-    assert submitted_buf.is_full()
-    assert len(submitted_buf._states) == 128
+    assert summary["completed_rollouts"] == 1
+    assert summary["successful_updates"] == 1
+    assert summary["failed_updates"] == 0
+    assert agent.policy_version == 1
+    assert agent.normalizer_version == 1
+    assert agent.global_epoch == 4
+
+    # Verify structured CSV outputs (PPO-8 Step 6)
+    with open(recorder.epoch_csv_path, "r", encoding="utf-8") as f:
+        epoch_rows = list(csv.DictReader(f))
+    with open(recorder.rollout_csv_path, "r", encoding="utf-8") as f:
+        rollout_rows = list(csv.DictReader(f))
+
+    assert len(epoch_rows) == 4
+    assert [int(r["global_epoch"]) for r in epoch_rows] == [1, 2, 3, 4]
+    assert len(rollout_rows) == 1
+    assert int(rollout_rows[0]["epochs_completed"]) == 4
+
+    # Verify Figure 5 plot generation (PPO-8 Step 7)
+    out_plot = generate_training_dynamics_plot(
+        recorder.epoch_csv_path, str(tmp_path / "metrics" / "ppo_loss.svg")
+    )
+    assert os.path.isfile(out_plot)
+    assert os.path.getsize(out_plot) > 100
+
+
+def test_action_monitoring_1280_window_and_outcome_attribution(tmp_path):
+    """Verify 1,280-decision monitoring window, outcome attribution, and None for unexecuted ops (PPO-9)."""
+    config = PPOConfig(
+        ACTION_DIM=14,
+        ROLLOUT_LENGTH=128,
+        PPO_EPOCHS=2,
+        MINIBATCH_SIZE=32,
+        DEVICE="cpu",
+    )
+    agent = PPOAgent(config)
+    recorder = PPOMetricsRecorder(str(tmp_path / "mon_metrics"))
+
+    reqs = [
+        make_raw_mut_req(
+            reward=2.0 if (i % 5 == 0) else 0.0,
+            delta_edges=1 if (i % 5 == 0) else 0,
+            found_crash=1 if (i == 50) else 0,
+        )
+        for i in range(MONITOR_WINDOW_DECISIONS + 5)
+    ]
+    conn = MockConnection(reqs)
+    handle_client(conn, agent, config, enable_training=False, metrics_recorder=recorder)
+
+    with open(recorder.action_jsonl_path, "r", encoding="utf-8") as f:
+        records = [json.loads(line) for line in f if line.strip()]
+
+    # 1 interval record at 1280 decisions + 1 session_end_flush record for trailing 5 decisions
+    assert len(records) == 2
+    first = records[0]
+    second = records[1]
+
+    assert first["flush_reason"] == "interval_1280"
+    assert first["sampled_decisions"] == 1280
+    assert first["confirmed_executions"] == 1279  # Request 1 had no prior pending action
+    assert sum(first["sampled_counts"]) == 1280
+    assert sum(first["executed_counts"]) == 1279
+    assert first["collection_entropy"] is not None
+    assert len(first["mean_probabilities"]) == 14
+
+    # Trailing window attributes decision #1280's delayed feedback on request #1281!
+    assert second["flush_reason"] == "session_end_flush"
+    assert second["sampled_decisions"] == 5
+    assert second["confirmed_executions"] == 5
+
+    # Operators with 0 executions in the small 5-step window MUST report None (not 0.0)
+    unexecuted = [op for op in second["per_operator_outcomes"] if op["executed_count"] == 0]
+    assert len(unexecuted) > 0
+    for op in unexecuted:
+        assert op["mean_reward"] is None
+        assert op["cov_success_rate"] is None
+
+
+def test_periodic_checkpoint_retention_and_final_save(tmp_path):
+    """Verify periodic checkpoint retention (latest 3) + final checkpoint save (PPO-11)."""
+    config = PPOConfig(
+        ACTION_DIM=14,
+        ROLLOUT_LENGTH=8,
+        PPO_EPOCHS=1,
+        MINIBATCH_SIZE=4,
+        CHECKPOINT_INTERVAL_SECONDS=1e-6,
+        CHECKPOINT_RETENTION_COUNT=3,
+        DEVICE="cpu",
+    )
+    agent = PPOAgent(config)
+    final_ckpt = str(tmp_path / "ckpts" / "ppo_final.pt")
+    mgr = PeriodicCheckpointManager(final_ckpt, config)
+
+    # 5 rollouts of 8 transitions -> 41 requests
+    reqs = [make_raw_mut_req(reward=0.5, delta_edges=1) for _ in range(41)]
+    conn = MockConnection(reqs)
+    stop_evt = threading.Event()
+    summary = handle_client(
+        conn,
+        agent,
+        config,
+        enable_training=True,
+        ckpt_manager=mgr,
+        stop_event=stop_evt,
+    )
+    assert summary["successful_updates"] == 5
+    assert mgr.save_final(agent) is True
+
+    ckpt_files = sorted(os.listdir(tmp_path / "ckpts"))
+    versioned = [f for f in ckpt_files if f.startswith("ppo_update_")]
+    assert len(versioned) == 3
+    assert versioned == ["ppo_update_0003.pt", "ppo_update_0004.pt", "ppo_update_0005.pt"]
+    assert "ppo_latest.pt" in ckpt_files
+    assert "ppo_final.pt" in ckpt_files

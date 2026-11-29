@@ -17,7 +17,7 @@ from typing import Dict, List
 import numpy as np
 
 from ppo_scheduler.agent import PPOAgent
-from ppo_scheduler.config import PPOConfig
+from ppo_scheduler.config import DEFAULT_ACTION_DIM, PPOConfig
 from ppo_scheduler.environment import MockMutationEnvironment
 from ppo_scheduler.state_preprocessor import StatePreprocessor
 from ppo_scheduler.train import seed_everything
@@ -51,7 +51,7 @@ def evaluate(
     preprocessor.eval_mode()   # freeze normalization stats
 
     agent = PPOAgent(config, preprocessor)
-    agent.load(checkpoint_path)
+    agent.load(checkpoint_path, expected_environment="mock")
     print(f"[evaluate] Loaded checkpoint: {checkpoint_path}")
 
     env = MockMutationEnvironment(config, rng_seed=config.SEED + 9999)
@@ -112,10 +112,10 @@ def evaluate(
 # ---------------------------------------------------------------------------
 
 def parse_args() -> argparse.Namespace:
-    p = argparse.ArgumentParser(description="PPO agent evaluation")
+    p = argparse.ArgumentParser(description="PPO agent mock evaluation")
     p.add_argument("--checkpoint",    type=str, required=True)
     p.add_argument("--num_episodes",  type=int, default=10)
-    p.add_argument("--action_dim",    type=int, default=8)
+    p.add_argument("--action_dim",    type=int, default=DEFAULT_ACTION_DIM)
     p.add_argument("--seed",          type=int, default=42)
     return p.parse_args()
 

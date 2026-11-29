@@ -37,8 +37,11 @@ TRACE_PATH_MAX  = 256
 TOTAL_OPERATORS = 14
 
 # Struct formats (little-endian native __attribute__((packed)))
-MUT_REQ_FMT   = "<B f 16s 64f B"
-MUT_REQ_SIZE  = struct.calcsize(MUT_REQ_FMT)   # 278 bytes
+MUT_REQ_LEGACY_FMT  = "<B f 16s 64f B"
+MUT_REQ_LEGACY_SIZE = struct.calcsize(MUT_REQ_LEGACY_FMT)  # 278 bytes
+
+MUT_REQ_FMT   = "<B f 16s 64f B I B"
+MUT_REQ_SIZE  = struct.calcsize(MUT_REQ_FMT)               # 283 bytes
 
 MUT_RESP_FMT  = "<B H"
 MUT_RESP_SIZE = struct.calcsize(MUT_RESP_FMT)  # 3 bytes
@@ -71,15 +74,26 @@ logger = logging.getLogger("ipc_bridge.server")
 
 def unpack_mut_req(data: bytes) -> Dict[str, Any]:
     """Unpack raw binary payload into a structured MSG_MUT_REQ dictionary."""
-    if len(data) < MUT_REQ_SIZE:
-        raise ValueError(f"Payload too short for MSG_MUT_REQ: {len(data)} < {MUT_REQ_SIZE}")
-
-    fields = struct.unpack_from(MUT_REQ_FMT, data)
-    msg_type = fields[0]
-    deferred_reward = fields[1]
-    coverage_vec = fields[2]
-    history_vec = fields[3:67]
-    queue_cur_changed = fields[67]
+    if len(data) >= MUT_REQ_SIZE:
+        fields = struct.unpack_from(MUT_REQ_FMT, data)
+        msg_type = fields[0]
+        deferred_reward = fields[1]
+        coverage_vec = fields[2]
+        history_vec = fields[3:67]
+        queue_cur_changed = fields[67]
+        delta_edges: Optional[int] = int(fields[68])
+        found_crash: Optional[int] = int(fields[69])
+    elif len(data) >= MUT_REQ_LEGACY_SIZE:
+        fields = struct.unpack_from(MUT_REQ_LEGACY_FMT, data)
+        msg_type = fields[0]
+        deferred_reward = fields[1]
+        coverage_vec = fields[2]
+        history_vec = fields[3:67]
+        queue_cur_changed = fields[67]
+        delta_edges = None
+        found_crash = None
+    else:
+        raise ValueError(f"Payload too short for MSG_MUT_REQ: {len(data)} < {MUT_REQ_LEGACY_SIZE}")
 
     return {
         "msg_type": msg_type,
@@ -87,7 +101,34 @@ def unpack_mut_req(data: bytes) -> Dict[str, Any]:
         "coverage_vec": coverage_vec,        # 16 bytes (128 bits)
         "history_vec": tuple(history_vec),   # 64 float32 values
         "queue_cur_changed": int(queue_cur_changed),
+        "delta_edges": delta_edges,
+        "found_crash": found_crash,
     }
+
+
+def pack_mut_req(
+    deferred_reward: float,
+    coverage_vec: bytes,
+    history_vec: Sequence[float],
+    queue_cur_changed: int = 0,
+    delta_edges: int = 0,
+    found_crash: int = 0,
+) -> bytes:
+    """Pack a 283-byte MSG_MUT_REQ datagram."""
+    if len(coverage_vec) != 16:
+        raise ValueError(f"coverage_vec must be 16 bytes, got {len(coverage_vec)}")
+    if len(history_vec) != 64:
+        raise ValueError(f"history_vec must have 64 floats, got {len(history_vec)}")
+    return struct.pack(
+        MUT_REQ_FMT,
+        MSG_MUT_REQ,
+        float(deferred_reward),
+        coverage_vec,
+        *[float(v) for v in history_vec],
+        int(queue_cur_changed),
+        int(delta_edges),
+        int(found_crash),
+    )
 
 
 def pack_mut_resp(action: int | Sequence[int], count: Optional[int] = None) -> bytes:

@@ -9,7 +9,7 @@
  * Socket path: DEFAULT_SOCKET_PATH (/tmp/afl_ai_bridge.sock)
  *
  * Message flow:
- *   C → Python : MSG_MUT_REQ    (192-D PPO state + deferred reward, 278 bytes)
+ *   C → Python : MSG_MUT_REQ    (192-D PPO state + deferred reward/outcomes, 283 bytes)
  *   Python → C : MSG_MUT_RESP   (single operator ID, 3 bytes)
  *   C → Python : MSG_SEED_QUERY (execution trace for seed prioritization, 2057 bytes)
  *   Python → C : MSG_SEED_VERD  (accept/skip verdict + Q-value, 6 bytes)
@@ -133,7 +133,7 @@ struct dl_reward_msg {
  *                         [16:32] operator success (state[144:160])
  *                         [32:48] last-op one-hot  (state[160:176])
  *                         [48:64] campaign telem.  (state[176:192])
- * Total size: 1 + 4 + 16 + 256 + 1 = 278 bytes.
+ * Total size: 1 + 4 + 16 + 256 + 1 + 4 + 1 = 283 bytes.
  * ------------------------------------------------------------------------- */
 struct mut_request_msg {
     uint8_t  type;              /* MSG_MUT_REQ (0x01)                         */
@@ -141,6 +141,8 @@ struct mut_request_msg {
     uint8_t  coverage_vec[16];  /* 128 coverage bits packed as 16 bytes       */
     float    history_vec[64];   /* 64-D mutation history + telemetry          */
     uint8_t  queue_cur_changed; /* 1 if AFL++ switched to a new seed          */
+    uint32_t delta_edges;       /* New cumulative coverage edges from R_{t-1} */
+    uint8_t  found_crash;       /* 1 if preceding execution triggered a crash */
 } __attribute__((packed));
 
 /* -------------------------------------------------------------------------

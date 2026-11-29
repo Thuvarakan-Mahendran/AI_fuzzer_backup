@@ -29,19 +29,27 @@ class RolloutBuffer:
         device:  torch device string used for tensor creation.
     """
 
-    def __init__(self, config: PPOConfig, device: str = "cpu") -> None:
+    def __init__(
+        self,
+        config: PPOConfig,
+        device: str = "cpu",
+        states_normalized: bool = True,
+    ) -> None:
         self._config = config
         self._device = device
         self._capacity = config.ROLLOUT_LENGTH
+        self.states_normalized = states_normalized
 
         # Pre-allocated storage (filled sequentially)
-        self._states:        list[np.ndarray] = []
-        self._actions:       list[int]        = []
-        self._rewards:       list[float]      = []
-        self._dones:         list[bool]       = []
-        self._values:        list[float]      = []
-        self._old_log_probs: list[float]      = []
-        self._next_states:   list[np.ndarray] = []
+        self._states:              list[np.ndarray] = []
+        self._actions:             list[int]        = []
+        self._rewards:             list[float]      = []
+        self._dones:               list[bool]       = []
+        self._values:              list[float]      = []
+        self._old_log_probs:       list[float]      = []
+        self._next_states:         list[np.ndarray] = []
+        self._policy_versions:     list[int]        = []
+        self._normalizer_versions: list[int]        = []
 
         # Computed by compute_returns_and_advantages()
         self._advantages: torch.Tensor | None = None
@@ -53,36 +61,42 @@ class RolloutBuffer:
 
     def add(
         self,
-        state:      np.ndarray,
-        action:     int,
-        reward:     float,
-        done:       bool,
-        value:      float,
-        log_prob:   float,
-        next_state: np.ndarray,
+        state:              np.ndarray,
+        action:             int,
+        reward:             float,
+        done:               bool,
+        value:              float,
+        log_prob:           float,
+        next_state:         np.ndarray,
+        policy_version:     int = 0,
+        normalizer_version: int = 0,
     ) -> None:
         """Store a single transition.
 
         Args:
-            state:      Pre-processed 192-D numpy state at time t.
-            action:     Selected action index.
-            reward:     Observed scalar reward.
-            done:       Whether the episode terminated.
-            value:      Critic estimate V(s_t) at collection time.
-            log_prob:   Log-probability of the selected action (old policy).
-            next_state: Pre-processed 192-D numpy state at time t+1.
+            state:              Normalized 192-D numpy state at time t (when states_normalized=True).
+            action:             Selected action index.
+            reward:             Observed scalar reward.
+            done:               Whether the episode terminated.
+            value:              Critic estimate V(s_t) at collection time.
+            log_prob:           Log-probability of the selected action (old policy).
+            next_state:         Normalized 192-D numpy state at time t+1.
+            policy_version:     Actor/critic policy version used at collection time.
+            normalizer_version: StatePreprocessor snapshot version used at collection time.
         """
         if len(self._states) >= self._capacity:
             raise RuntimeError(
                 "RolloutBuffer is full.  Call clear() before adding more."
             )
-        self._states.append(state.copy())
+        self._states.append(state.copy().astype(np.float32))
         self._actions.append(int(action))
         self._rewards.append(float(reward))
         self._dones.append(bool(done))
         self._values.append(float(value))
         self._old_log_probs.append(float(log_prob))
-        self._next_states.append(next_state.copy())
+        self._next_states.append(next_state.copy().astype(np.float32))
+        self._policy_versions.append(int(policy_version))
+        self._normalizer_versions.append(int(normalizer_version))
 
     def is_full(self) -> bool:
         """True when the buffer holds exactly ROLLOUT_LENGTH transitions."""
@@ -215,6 +229,8 @@ class RolloutBuffer:
         self._values.clear()
         self._old_log_probs.clear()
         self._next_states.clear()
+        self._policy_versions.clear()
+        self._normalizer_versions.clear()
         self._advantages = None
         self._returns    = None
 

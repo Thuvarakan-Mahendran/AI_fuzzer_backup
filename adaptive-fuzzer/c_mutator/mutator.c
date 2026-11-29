@@ -42,17 +42,28 @@ static uint16_t select_next_action(mutator_state_t *state)
 {
     /* Build the current AFL++ snapshot from immediate preceding execution */
     afl_snapshot_t snap = {
-        .trace_bits    = state->afl->fsrv.trace_bits,
-        .bitmap_size   = state->afl->fsrv.map_size
-                         ? (size_t)state->afl->fsrv.map_size
-                         : AFL_BITMAP_BYTES,
-        .saved_crashes = state->afl->saved_crashes,
-        .saved_hangs   = state->afl->saved_hangs,
-        .current_entry = state->afl->current_entry,
+        .trace_bits       = state->afl->fsrv.trace_bits,
+        .bitmap_size      = state->afl->fsrv.map_size
+                            ? (size_t)state->afl->fsrv.map_size
+                            : AFL_BITMAP_BYTES,
+        .saved_crashes    = state->afl->saved_crashes,
+        .saved_hangs      = state->afl->saved_hangs,
+        .current_entry    = state->afl->current_entry,
+        .queued_items     = state->afl->queued_items,
+        .cycles_wo_finds  = state->afl->cycles_wo_finds,
+        .cur_seed_len     = state->afl->queue_cur ? state->afl->queue_cur->len : 0u,
+        .cur_seed_exec_us = state->afl->queue_cur ? state->afl->queue_cur->exec_us : 0ULL,
     };
 
     /* Compute deferred reward from previous single execution */
     float r_deferred = agg_compute_reward(&state->agg, &snap);
+
+    /* DOC-1 Step 8: Attribute completed execution feedback to the actual
+     * preceding operator BEFORE building the next observation (and skip
+     * attribution on step 0 where snap reflects only the dry-run seed). */
+    if (state->has_pending_action) {
+        agg_update_history(&state->agg, state->last_action);
+    }
 
     /* Send real-time reward feedback to DL daemon if connected */
     if (state->dl_ipc && ipc_client_is_connected(state->dl_ipc)) {
@@ -66,12 +77,12 @@ static uint16_t select_next_action(mutator_state_t *state)
         ipc_client_send_dl_reward(state->dl_ipc, &dl_rew);
     }
 
-    /* Assemble the request message */
+    /* Assemble the request message (refreshes telemetry [48..63] internally) */
     struct mut_request_msg req;
     memset(&req, 0, sizeof(req));
     agg_build_mut_request(&state->agg, &snap, r_deferred, &req);
 
-    /* Attempt IPC round-trip via decoupled socket client */
+    /* Attempt synchronous IPC round-trip (blocks cleanly during PPO rollout updates) */
     if (ipc_client_is_connected(state->ipc)) {
         struct mut_response_msg resp;
         memset(&resp, 0, sizeof(resp));
@@ -122,12 +133,21 @@ mutator_state_t *afl_custom_init(afl_state_t *afl, unsigned int seed)
     trace_collector_init();
     trace_begin(&state->trace_buf, 0);
 
-    /* Initialize decoupled IPC client (100ms timeout, 5 retries) for PPO */
-    state->ipc = ipc_client_init(DEFAULT_SOCKET_PATH, 100, 5);
+    /* Initialize decoupled IPC client for synchronous PPO (default 10s timeout) */
+    uint32_t ppo_timeout_ms = PPO_IPC_TIMEOUT_MS;
+    const char *timeout_env = getenv("AFL_PPO_TIMEOUT_MS");
+    if (timeout_env) {
+        unsigned long parsed = strtoul(timeout_env, NULL, 10);
+        if (parsed > 0 && parsed <= 600000UL) {
+            ppo_timeout_ms = (uint32_t)parsed;
+        }
+    }
+    state->ipc = ipc_client_init(DEFAULT_SOCKET_PATH, ppo_timeout_ms, 5);
     if (!ipc_client_is_connected(state->ipc)) {
         fprintf(stderr, "[mutator] ppo daemon not found — running in fallback mode\n");
     } else {
-        fprintf(stderr, "[mutator] connected to ppo daemon at %s\n", DEFAULT_SOCKET_PATH);
+        fprintf(stderr, "[mutator] connected to ppo daemon at %s (timeout=%ums)\n",
+                DEFAULT_SOCKET_PATH, ppo_timeout_ms);
     }
 
     /* Initialize decoupled IPC client for DL seed prioritization daemon */
@@ -138,8 +158,9 @@ mutator_state_t *afl_custom_init(afl_state_t *afl, unsigned int seed)
         fprintf(stderr, "[mutator] connected to dl daemon at %s\n", DL_SOCKET_PATH);
     }
 
-    /* Initialise last_action tracking */
-    state->last_action = 0;
+    /* Initialise pending action tracking (DOC-1 Step 8) */
+    state->last_action        = 0;
+    state->has_pending_action = 0;
 
     return state;
 }
@@ -291,11 +312,13 @@ size_t afl_custom_fuzz(mutator_state_t *data, uint8_t *buf, size_t buf_size,
     memcpy(data->out_buf, buf, cur_len);
 
     /* Query PPO daemon synchronously for the single next scheduled operator */
-    uint16_t chosen_op = select_next_action(data);
-    data->last_action  = chosen_op;
+    uint16_t chosen_op        = select_next_action(data);
+    data->last_action         = chosen_op;
+    data->has_pending_action  = 1u;
 
-    /* Update decay history for this operator */
-    agg_update_history(&data->agg, chosen_op);
+    /* Note (DOC-1 Step 8): agg_update_history() is invoked inside the NEXT
+     * select_next_action() call after AFL++ finishes executing this mutant,
+     * ensuring operator usage/success/last-op reflect confirmed execution. */
 
     /* Apply the selected mutation */
     size_t effective_max = (max_size < data->max_size) ? max_size : data->max_size;

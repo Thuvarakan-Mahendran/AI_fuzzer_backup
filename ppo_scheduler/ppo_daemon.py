@@ -1,34 +1,37 @@
 #!/usr/bin/env python3
 """
-ppo_daemon.py – Production PPO learning daemon bridging AFL++ and PPOAgent.
+ppo_daemon.py – Synchronous Production PPO Learning Daemon for AFL++.
 
-Imports:
-  - ipc_bridge.server_python.IPCServer for SOCK_SEQPACKET communication.
-  - ppo_scheduler.agent.PPOAgent for policy inference and gradient updates.
-
-Non-blocking concurrency architecture:
-  1. Incoming MSG_MUT_REQ is unpacked into a 192-D state vector (128 cov + 64 hist).
-  2. PPOAgent generates actions immediately via select_action().
-  3. MSG_MUT_RESP is transmitted back to the C mutator instantly (< 1 ms latency).
-  4. If online learning is active, completed rollout buffers are passed to a
-     background worker thread for optimization, guaranteeing that PyTorch
-     backpropagation NEVER stalls the AFL++ forkserver.
+Implements:
+  - PPO-5 & PPO-6: Synchronous on-policy rollout collection (N=128) with frozen
+    policy/normalizer snapshots and zero queue-overflow rollout dropping.
+  - PPO-7: KL-based early stopping telemetry logging.
+  - PPO-8: Validated loss logging and structured CSV persistence
+    (ppo_epoch_metrics.csv and ppo_rollout_metrics.csv).
+  - PPO-9: Sampled vs. confirmed-executed 14-operator histograms, collection
+    probabilities/entropy, and disaggregated per-operator outcome monitoring.
+  - PPO-11: Separated --load-checkpoint / --save-checkpoint CLI flags, atomic
+    5-minute periodic checkpointing with 3-file retention, and deferred
+    signal-safe shutdown checkpointing.
+  - PPO-12: Live environment provenance enforcement ('live_afl').
 """
 
 from __future__ import annotations
 
 import argparse
+import csv
+import json
 import logging
+import math
 import os
-import queue
 import signal
+import socket
 import sys
 import threading
 import time
 from typing import Any, Dict, List, Optional, Tuple
 
 import numpy as np
-import torch
 
 # Ensure adaptive-fuzzer/ipc_bridge and Research are in sys.path
 _PPO_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -51,57 +54,39 @@ from server_python.socket_server import (
     pack_mut_resp,
     pack_seed_verd,
     unpack_mut_req,
-    unpack_seed_query,
 )
 
 logger = logging.getLogger("ppo_daemon")
 
-
-class BackgroundTrainer:
-    """Asynchronous worker that updates PPOAgent in the background without blocking IPC."""
-
-    def __init__(self, agent: PPOAgent) -> None:
-        self.agent = agent
-        self.update_queue: queue.Queue[RolloutBuffer] = queue.Queue(maxsize=4)
-        self.running = True
-        self.thread = threading.Thread(target=self._worker_loop, daemon=True)
-        self.thread.start()
-
-    def submit(self, buffer: RolloutBuffer) -> bool:
-        try:
-            self.update_queue.put_nowait(buffer)
-            return True
-        except queue.Full:
-            logger.warning("Trainer queue full; skipping rollout update.")
-            return False
-
-    def _worker_loop(self) -> None:
-        while self.running:
-            try:
-                buf = self.update_queue.get(timeout=0.5)
-            except queue.Empty:
-                continue
-
-            try:
-                t0 = time.time()
-                metrics = self.agent.update(buf)
-                elapsed = (time.time() - t0) * 1000.0
-                logger.info(
-                    "Background PPO update completed in %.1f ms | Loss: %.4f | Entropy: %.4f",
-                    elapsed, metrics.get("combined_loss", 0.0), metrics.get("entropy", 0.0)
-                )
-            except Exception as e:
-                logger.error("Error during background PPO update: %s", e)
-            finally:
-                self.update_queue.task_done()
-
-    def stop(self) -> None:
-        self.running = False
-        if self.thread.is_alive():
-            self.thread.join(timeout=1.0)
+MONITOR_WINDOW_DECISIONS: int = 1280
+REQUIRED_UPDATE_METRIC_KEYS: Tuple[str, ...] = (
+    "policy_loss",
+    "value_loss",
+    "entropy",
+    "total_loss",
+)
 
 
-def decode_192d_state(coverage_vec_bytes: bytes, history_vec_floats: Tuple[float, ...], action_dim: int = 14) -> np.ndarray:
+def validate_update_metrics(metrics: Dict[str, Any]) -> None:
+    """Ensure required scalar PPO metrics exist and are finite (PPO-8 Step 2)."""
+    if not isinstance(metrics, dict):
+        raise TypeError(f"Expected metrics dict from PPOAgent.update(), got {type(metrics)}")
+
+    for key in REQUIRED_UPDATE_METRIC_KEYS:
+        if key not in metrics:
+            raise KeyError(f"Missing required PPO update metric '{key}'")
+        val = metrics[key]
+        if not isinstance(val, (int, float, np.floating)) or isinstance(val, bool):
+            raise TypeError(f"Metric '{key}' has non-numeric value {val!r}")
+        if not math.isfinite(float(val)):
+            raise ValueError(f"Metric '{key}' is non-finite: {val}")
+
+
+def decode_192d_state(
+    coverage_vec_bytes: bytes,
+    history_vec_floats: Tuple[float, ...],
+    action_dim: int = TOTAL_OPERATORS,
+) -> np.ndarray:
     """Decode MSG_MUT_REQ binary fields into a 192-D numpy state vector."""
     cov_bits = np.unpackbits(np.frombuffer(coverage_vec_bytes, dtype=np.uint8)).astype(np.float32)
     hist = np.array(history_vec_floats, dtype=np.float32)
@@ -109,36 +94,348 @@ def decode_192d_state(coverage_vec_bytes: bytes, history_vec_floats: Tuple[float
     # Defensive check: ensure last_op slice (history[32:48]) is strictly all-zero or valid one-hot
     last_op = hist[32:48]
     ones = np.where(last_op == 1.0)[0]
-    if not (np.all(last_op == 0.0) or (len(ones) == 1 and ones[0] < action_dim and np.sum(last_op) == 1.0)):
+    if not (
+        np.all(last_op == 0.0)
+        or (len(ones) == 1 and ones[0] < action_dim and np.sum(last_op) == 1.0)
+    ):
         hist[32:48] = 0.0
 
     return np.concatenate([cov_bits, hist])
+
+
+class PPOMetricsRecorder:
+    """Persists epoch CSV, rollout CSV, and 1,280-decision operator JSONL telemetry (PPO-8 & PPO-9)."""
+
+    EPOCH_HEADERS = [
+        "rollout_id",
+        "local_epoch",
+        "global_epoch",
+        "policy_loss",
+        "value_loss",
+        "total_loss",
+        "entropy",
+        "optimizer_steps",
+        "approx_kl",
+    ]
+
+    ROLLOUT_HEADERS = [
+        "rollout_id",
+        "policy_loss",
+        "value_loss",
+        "total_loss",
+        "entropy",
+        "epochs_completed",
+        "optimizer_steps",
+        "update_duration_ms",
+        "initial_kl",
+        "final_kl",
+        "early_stopped",
+        "stop_reason",
+    ]
+
+    def __init__(self, metrics_dir: str = "") -> None:
+        self.metrics_dir = metrics_dir
+        self.epoch_csv_path = ""
+        self.rollout_csv_path = ""
+        self.action_jsonl_path = ""
+
+        if self.metrics_dir:
+            os.makedirs(self.metrics_dir, exist_ok=True)
+            self.epoch_csv_path = os.path.join(self.metrics_dir, "ppo_epoch_metrics.csv")
+            self.rollout_csv_path = os.path.join(self.metrics_dir, "ppo_rollout_metrics.csv")
+            self.action_jsonl_path = os.path.join(self.metrics_dir, "ppo_action_monitoring.jsonl")
+            self._ensure_csv_header(self.epoch_csv_path, self.EPOCH_HEADERS)
+            self._ensure_csv_header(self.rollout_csv_path, self.ROLLOUT_HEADERS)
+
+    @staticmethod
+    def _ensure_csv_header(path: str, headers: List[str]) -> None:
+        if not os.path.exists(path) or os.path.getsize(path) == 0:
+            with open(path, "w", newline="", encoding="utf-8") as f:
+                writer = csv.writer(f)
+                writer.writerow(headers)
+
+    def record_update(self, metrics: Dict[str, Any], duration_ms: float) -> None:
+        """Append epoch-level and rollout-level CSV records for a completed PPO update."""
+        if not self.metrics_dir:
+            return
+
+        epoch_history = metrics.get("epoch_history", [])
+        with open(self.epoch_csv_path, "a", newline="", encoding="utf-8") as f:
+            writer = csv.writer(f)
+            for ep in epoch_history:
+                if not ep.get("completed", True):
+                    continue
+                writer.writerow([
+                    ep["rollout_id"],
+                    ep["local_epoch"],
+                    ep["global_epoch"],
+                    f"{ep['policy_loss']:.8f}",
+                    f"{ep['value_loss']:.8f}",
+                    f"{ep['total_loss']:.8f}",
+                    f"{ep['entropy']:.8f}",
+                    ep["optimizer_steps"],
+                    f"{ep['approx_kl']:.8f}",
+                ])
+            f.flush()
+
+        with open(self.rollout_csv_path, "a", newline="", encoding="utf-8") as f:
+            writer = csv.writer(f)
+            writer.writerow([
+                metrics.get("rollout_id", 0),
+                f"{metrics['policy_loss']:.8f}",
+                f"{metrics['value_loss']:.8f}",
+                f"{metrics['total_loss']:.8f}",
+                f"{metrics['entropy']:.8f}",
+                metrics.get("epochs_completed", len(epoch_history)),
+                metrics.get("optimizer_steps", 0),
+                f"{duration_ms:.3f}",
+                f"{metrics.get('initial_kl', 0.0):.8f}",
+                f"{metrics.get('final_kl', 0.0):.8f}",
+                int(bool(metrics.get("early_stopped", False))),
+                metrics.get("stop_reason", "max_epochs"),
+            ])
+            f.flush()
+
+    def record_action_window(self, record: Dict[str, Any]) -> None:
+        """Append one 1,280-decision (or shutdown-flush) action/outcome monitoring record."""
+        if not self.metrics_dir:
+            return
+        with open(self.action_jsonl_path, "a", encoding="utf-8") as f:
+            f.write(json.dumps(record) + "\n")
+            f.flush()
+
+
+class ActionOutcomeMonitor:
+    """Tracks sampled vs. confirmed-executed histograms & disaggregated outcomes (PPO-9 Steps 4–6)."""
+
+    def __init__(self, action_dim: int) -> None:
+        self.action_dim = action_dim
+        self.window_index = 0
+        self.reset_interval()
+
+    def reset_interval(self) -> None:
+        self.sampled_counts = np.zeros(self.action_dim, dtype=np.int64)
+        self.executed_counts = np.zeros(self.action_dim, dtype=np.int64)
+        self.reward_sums = np.zeros(self.action_dim, dtype=np.float64)
+        self.new_cov_counts = np.zeros(self.action_dim, dtype=np.int64)
+        self.crash_counts = np.zeros(self.action_dim, dtype=np.int64)
+        self.outcome_available_counts = np.zeros(self.action_dim, dtype=np.int64)
+        self.decisions_in_window = 0
+
+    def record_sampled(self, action: int) -> None:
+        if 0 <= action < self.action_dim:
+            self.sampled_counts[action] += 1
+            self.decisions_in_window += 1
+
+    def record_confirmed_execution(
+        self,
+        action: int,
+        reward: float,
+        delta_edges: Optional[int],
+        found_crash: Optional[int],
+    ) -> None:
+        if not (0 <= action < self.action_dim):
+            return
+        self.executed_counts[action] += 1
+        self.reward_sums[action] += float(reward)
+        if delta_edges is not None and found_crash is not None:
+            self.outcome_available_counts[action] += 1
+            if int(delta_edges) > 0:
+                self.new_cov_counts[action] += 1
+            if int(found_crash) > 0:
+                self.crash_counts[action] += 1
+
+    def has_data(self) -> bool:
+        return bool(self.decisions_in_window > 0 or np.any(self.executed_counts > 0))
+
+    def flush_window(
+        self,
+        agent: PPOAgent,
+        elapsed_sec: float,
+        latest_training_entropy: Optional[float],
+        reason: str = "interval",
+    ) -> Dict[str, Any]:
+        self.window_index += 1
+        col_mon = agent.pop_collection_monitoring()
+
+        total_sampled = int(self.sampled_counts.sum())
+        sampled_freqs = [
+            float(c) / float(total_sampled) if total_sampled > 0 else 0.0
+            for c in self.sampled_counts.tolist()
+        ]
+
+        per_operator: List[Dict[str, Any]] = []
+        for op_id in range(self.action_dim):
+            exec_cnt = int(self.executed_counts[op_id])
+            out_cnt = int(self.outcome_available_counts[op_id])
+            per_operator.append({
+                "operator_id":      op_id,
+                "sampled_count":    int(self.sampled_counts[op_id]),
+                "sampled_freq":     sampled_freqs[op_id],
+                "executed_count":   exec_cnt,
+                "mean_reward":      float(self.reward_sums[op_id] / exec_cnt) if exec_cnt > 0 else None,
+                "new_cov_count":    int(self.new_cov_counts[op_id]) if out_cnt > 0 else None,
+                "cov_success_rate": float(self.new_cov_counts[op_id] / out_cnt) if out_cnt > 0 else None,
+                "crash_count":      int(self.crash_counts[op_id]) if out_cnt > 0 else None,
+            })
+
+        record = {
+            "window_id":               self.window_index,
+            "flush_reason":            reason,
+            "elapsed_seconds":         round(float(elapsed_sec), 3),
+            "completed_ppo_updates":   agent.policy_version,
+            "global_epoch":            agent.global_epoch,
+            "sampled_decisions":       total_sampled,
+            "confirmed_executions":    int(self.executed_counts.sum()),
+            "sampled_counts":          self.sampled_counts.tolist(),
+            "sampled_frequencies":     sampled_freqs,
+            "executed_counts":         self.executed_counts.tolist(),
+            "mean_probabilities":      col_mon["mean_probs"],
+            "collection_entropy":      col_mon["collection_entropy"],
+            "latest_training_entropy": latest_training_entropy,
+            "per_operator_outcomes":   per_operator,
+        }
+        self.reset_interval()
+        return record
+
+
+class PeriodicCheckpointManager:
+    """Manages periodic atomic checkpoints, 3-file retention, and final saves (PPO-11 Steps 5–10)."""
+
+    def __init__(self, save_checkpoint_path: str, config: PPOConfig) -> None:
+        self.final_path = os.path.abspath(save_checkpoint_path) if save_checkpoint_path else ""
+        self.ckpt_dir = os.path.dirname(self.final_path) if self.final_path else ""
+        self.interval_sec = float(config.CHECKPOINT_INTERVAL_SECONDS)
+        self.retention_count = int(config.CHECKPOINT_RETENTION_COUNT)
+        self.last_save_time = time.monotonic()
+        self.periodic_paths: List[str] = []
+
+        if self.ckpt_dir:
+            os.makedirs(self.ckpt_dir, exist_ok=True)
+
+    def maybe_save_periodic(self, agent: PPOAgent, force: bool = False) -> Optional[str]:
+        """Save ppo_update_XXXX.pt and ppo_latest.pt at a safe post-update boundary."""
+        if not self.final_path:
+            return None
+        now = time.monotonic()
+        if not force and (now - self.last_save_time) < self.interval_sec:
+            return None
+
+        versioned_path = os.path.join(self.ckpt_dir, f"ppo_update_{agent.policy_version:04d}.pt")
+        latest_path = os.path.join(self.ckpt_dir, "ppo_latest.pt")
+
+        try:
+            t0 = time.monotonic()
+            agent.save(versioned_path, environment="live_afl")
+            agent.save(latest_path, environment="live_afl")
+            dur_ms = (time.monotonic() - t0) * 1000.0
+            self.last_save_time = time.monotonic()
+
+            if versioned_path not in self.periodic_paths:
+                self.periodic_paths.append(versioned_path)
+
+            while len(self.periodic_paths) > self.retention_count:
+                oldest = self.periodic_paths.pop(0)
+                if os.path.exists(oldest) and oldest not in (latest_path, self.final_path):
+                    try:
+                        os.unlink(oldest)
+                    except OSError as unlink_err:
+                        logger.warning("Could not remove old periodic checkpoint %s: %s", oldest, unlink_err)
+
+            logger.info(
+                "Periodic PPO checkpoint saved -> %s & %s (step=%d, global_epoch=%d, %.1f ms)",
+                versioned_path,
+                latest_path,
+                agent.policy_version,
+                agent.global_epoch,
+                dur_ms,
+            )
+            return versioned_path
+        except Exception as exc:
+            logger.error("Periodic PPO checkpoint save failed: %s", exc)
+            return None
+
+    def save_final(self, agent: PPOAgent) -> bool:
+        """Save final campaign checkpoint atomically during orderly shutdown."""
+        if not self.final_path:
+            return False
+        try:
+            t0 = time.monotonic()
+            agent.save(self.final_path, environment="live_afl")
+            dur_ms = (time.monotonic() - t0) * 1000.0
+            logger.info(
+                "Saved final PPO checkpoint -> %s (step=%d, global_epoch=%d, %.1f ms)",
+                self.final_path,
+                agent.policy_version,
+                agent.global_epoch,
+                dur_ms,
+            )
+            return True
+        except Exception as exc:
+            logger.error("Failed to save final PPO checkpoint to %s: %s", self.final_path, exc)
+            return False
 
 
 def handle_client(
     conn: Any,
     agent: PPOAgent,
     config: PPOConfig,
-    trainer: Optional[BackgroundTrainer],
-    verbose: bool,
-    batch_size: int = 1,
-) -> None:
-    """Handle client session with immediate response delivery and deferred learning."""
+    enable_training: bool = True,
+    verbose: bool = False,
+    metrics_recorder: Optional[PPOMetricsRecorder] = None,
+    ckpt_manager: Optional[PeriodicCheckpointManager] = None,
+    stop_event: Optional[threading.Event] = None,
+) -> Dict[str, Any]:
+    """Handle one AFL++ client session with synchronous on-policy PPO updates.
+
+    Execution order on each MSG_MUT_REQ (PPO-5 & PPO-6 Steps 3–6):
+      1. Decode raw 192-D state.
+      2. Finalize preceding action's feedback & append transition #k to RolloutBuffer.
+      3. If RolloutBuffer reaches capacity (128): pause fuzzing (withhold MSG_MUT_RESP),
+         run synchronous `agent.update(buffer)`, validate/persist metrics, activate
+         next rollout's normalizer snapshot & policy version, clear buffer, and run
+         periodic checkpoint check.
+      4. Normalize current state under active normalizer, select next action with
+         active policy, send MSG_MUT_RESP, and record pending decision.
+    """
     n_mut_reqs = 0
     n_seed_queries = 0
+    completed_rollouts = 0
+    successful_updates = 0
+    failed_updates = 0
+    total_train_ms = 0.0
+    latest_training_entropy: Optional[float] = None
+    session_start = time.monotonic()
 
-    buffer = RolloutBuffer(config) if trainer else None
+    if hasattr(conn, "settimeout"):
+        try:
+            conn.settimeout(0.5)
+        except OSError:
+            pass
 
-    # Track last transition for credit assignment
-    last_state: Optional[np.ndarray] = None
+    if enable_training:
+        agent._preprocessor.train_mode()
+        buffer: Optional[RolloutBuffer] = RolloutBuffer(
+            config, device=agent._device, states_normalized=True
+        )
+    else:
+        agent._preprocessor.eval_mode()
+        buffer = None
+
+    monitor = ActionOutcomeMonitor(config.ACTION_DIM)
+
+    # Pending decision awaiting feedback on the next MSG_MUT_REQ
+    last_norm_state: Optional[np.ndarray] = None
     last_action: Optional[int] = None
     last_log_prob: Optional[float] = None
     last_value: Optional[float] = None
 
     try:
-        while True:
+        while not (stop_event is not None and stop_event.is_set()):
             try:
                 data = conn.recv(4096)
+            except socket.timeout:
+                continue
             except OSError as e:
                 if verbose:
                     logger.debug("recv() error: %s", e)
@@ -154,42 +451,123 @@ def handle_client(
                 req = unpack_mut_req(data)
                 deferred_reward = req["deferred_reward"]
                 queue_cur_changed = req["queue_cur_changed"]
+                delta_edges = req.get("delta_edges")
+                found_crash = req.get("found_crash")
 
-                # 1. Decode current 192-D state
-                state = decode_192d_state(req["coverage_vec"], req["history_vec"], config.ACTION_DIM)
+                # 1. Decode current raw 192-D state
+                raw_state = decode_192d_state(
+                    req["coverage_vec"], req["history_vec"], config.ACTION_DIM
+                )
 
-                # 2. Select single mutation action from current policy (Algorithm 1)
-                action, log_prob, value = agent.select_action(state, deterministic=False)
+                # 2. Credit preceding action & finalize rollout transition BEFORE next action
+                if last_action is not None:
+                    monitor.record_confirmed_execution(
+                        action=last_action,
+                        reward=deferred_reward,
+                        delta_edges=delta_edges,
+                        found_crash=found_crash,
+                    )
 
-                # 3. Transmit MSG_MUT_RESP immediately (< 1 ms latency)
+                    if enable_training and buffer is not None and last_norm_state is not None:
+                        # Normalize s_{t+1} under the SAME frozen collection normalizer (record_stats=False
+                        # avoids double-counting raw_state when it is normalized for action selection below)
+                        next_norm_state = agent.normalize_state(raw_state, record_stats=False)
+                        buffer.add(
+                            state=last_norm_state,
+                            action=last_action,
+                            reward=deferred_reward,
+                            done=(queue_cur_changed == 1),
+                            value=last_value,
+                            log_prob=last_log_prob,
+                            next_state=next_norm_state,
+                            policy_version=agent.policy_version,
+                            normalizer_version=agent.normalizer_version,
+                        )
+
+                        # 3. Synchronous rollout boundary: pause fuzzing until PPO optimization finishes
+                        if buffer.is_full():
+                            completed_rollouts += 1
+                            try:
+                                t_upd = time.monotonic()
+                                metrics = agent.update(buffer)
+                                upd_ms = (time.monotonic() - t_upd) * 1000.0
+                                validate_update_metrics(metrics)
+                            except Exception as exc:
+                                failed_updates += 1
+                                logger.error(
+                                    "Synchronous PPO update #%d failed (retaining rollout buffer & stopping): %s",
+                                    completed_rollouts,
+                                    exc,
+                                )
+                                break
+
+                            successful_updates += 1
+                            total_train_ms += upd_ms
+                            latest_training_entropy = float(metrics["entropy"])
+
+                            logger.info(
+                                "PPO update #%d completed in %.1f ms | Total Loss: %.4f | "
+                                "Policy Loss: %.4f | Value Loss: %.4f | Entropy: %.4f | "
+                                "Epochs: %d/%d | KL: %.5f (%s)",
+                                metrics["rollout_id"],
+                                upd_ms,
+                                metrics["total_loss"],
+                                metrics["policy_loss"],
+                                metrics["value_loss"],
+                                metrics["entropy"],
+                                metrics["epochs_completed"],
+                                config.PPO_EPOCHS,
+                                metrics["final_kl"],
+                                metrics["stop_reason"],
+                            )
+
+                            if metrics_recorder is not None:
+                                metrics_recorder.record_update(metrics, upd_ms)
+
+                            buffer.clear()
+
+                            if ckpt_manager is not None:
+                                ckpt_manager.maybe_save_periodic(agent)
+
+                # 4. Normalize current state under active normalizer & select next operator
+                norm_state = agent.normalize_state(raw_state, record_stats=enable_training)
+                action, log_prob, value = agent.select_action(
+                    norm_state, deterministic=False, already_normalized=True
+                )
+                monitor.record_sampled(action)
+
+                if n_mut_reqs % MONITOR_WINDOW_DECISIONS == 0:
+                    win_rec = monitor.flush_window(
+                        agent=agent,
+                        elapsed_sec=time.monotonic() - session_start,
+                        latest_training_entropy=latest_training_entropy,
+                        reason="interval_1280",
+                    )
+                    logger.info(
+                        "Operator histogram (window #%d, %d decisions, col_entropy=%s): sampled=%s executed=%s",
+                        win_rec["window_id"],
+                        win_rec["sampled_decisions"],
+                        f"{win_rec['collection_entropy']:.4f}"
+                        if win_rec["collection_entropy"] is not None
+                        else "N/A",
+                        win_rec["sampled_counts"],
+                        win_rec["executed_counts"],
+                    )
+                    if metrics_recorder is not None:
+                        metrics_recorder.record_action_window(win_rec)
+
+                # 5. Transmit MSG_MUT_RESP to resume AFL++ execution
                 resp = pack_mut_resp(action)
                 conn.send(resp)
 
-                # 4. Record transition into RolloutBuffer for training
-                if trainer and buffer is not None and last_state is not None:
-                    buffer.add(
-                        state=last_state,
-                        action=last_action,
-                        reward=deferred_reward,
-                        next_state=state,
-                        value=last_value,
-                        log_prob=last_log_prob,
-                        done=(queue_cur_changed == 1),
-                    )
-
-                    if buffer.is_full():
-                        trainer.submit(buffer)
-                        buffer = RolloutBuffer(config)
-
-                # Update state tracking
-                last_state = state
+                # Update pending state tracking for next request's credit assignment
+                last_norm_state = norm_state
                 last_action = action
                 last_log_prob = log_prob
                 last_value = value
 
             elif msg_type == MSG_SEED_QUERY:
                 n_seed_queries += 1
-                # Seed prioritization query – accept all with fixed Q-value for now
                 resp = pack_seed_verd(q_value=0.85, accept=1)
                 conn.send(resp)
 
@@ -197,19 +575,75 @@ def handle_client(
                 logger.warning("Unknown message type: 0x%02x (%d bytes)", msg_type, len(data))
 
     finally:
+        elapsed_total = max(time.monotonic() - session_start, 1e-6)
+        if monitor.has_data():
+            flush_rec = monitor.flush_window(
+                agent=agent,
+                elapsed_sec=elapsed_total,
+                latest_training_entropy=latest_training_entropy,
+                reason="session_end_flush",
+            )
+            if metrics_recorder is not None:
+                metrics_recorder.record_action_window(flush_rec)
+
         conn.close()
         logger.info(
-            "Session closed. Handled %d mutation requests and %d seed queries.",
-            n_mut_reqs, n_seed_queries
+            "Session closed. mut_reqs=%d | seed_queries=%d | completed_rollouts=%d | "
+            "successful_updates=%d | failed_updates=%d | train_time=%.1f ms | throughput=%.1f req/s",
+            n_mut_reqs,
+            n_seed_queries,
+            completed_rollouts,
+            successful_updates,
+            failed_updates,
+            total_train_ms,
+            float(n_mut_reqs) / elapsed_total,
         )
+
+    return {
+        "n_mut_reqs":          n_mut_reqs,
+        "n_seed_queries":      n_seed_queries,
+        "completed_rollouts":  completed_rollouts,
+        "successful_updates":  successful_updates,
+        "failed_updates":      failed_updates,
+        "retained_buffer":     buffer,
+    }
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="PPO Scheduler Daemon for AFL++ Custom Mutator")
+    parser = argparse.ArgumentParser(description="Synchronous PPO Scheduler Daemon for AFL++ Custom Mutator")
     parser.add_argument("--sock", default=DEFAULT_SOCKET_PATH, help="UNIX domain socket path")
-    parser.add_argument("--batch-size", type=int, default=1, help=argparse.SUPPRESS)  # Deprecated: single-step PPO (Algorithm 1)
-    parser.add_argument("--checkpoint", type=str, default="", help="Path to model checkpoint to load/save")
-    parser.add_argument("--no-train", action="store_true", help="Inference only mode (disable online training)")
+    parser.add_argument("--batch-size", type=int, default=1, help=argparse.SUPPRESS)
+    parser.add_argument(
+        "--load-checkpoint",
+        type=str,
+        default="",
+        help="Existing live_afl v2 checkpoint path to restore at startup (PPO-11)",
+    )
+    parser.add_argument(
+        "--save-checkpoint",
+        type=str,
+        default="",
+        help="Destination path for final PPO checkpoint & periodic sibling checkpoints (PPO-11)",
+    )
+    parser.add_argument(
+        "--metrics-dir",
+        type=str,
+        default="",
+        help="Directory for ppo_epoch_metrics.csv, ppo_rollout_metrics.csv, and action monitoring JSONL",
+    )
+    parser.add_argument(
+        "--entropy-coef",
+        type=float,
+        default=0.01,
+        help="Entropy bonus coefficient (default: 0.01; PPO-9)",
+    )
+    parser.add_argument(
+        "--checkpoint-interval",
+        type=float,
+        default=300.0,
+        help="Periodic checkpoint save interval in seconds (default: 300s; PPO-11)",
+    )
+    parser.add_argument("--no-train", action="store_true", help="Inference-only mode (disable online training)")
     parser.add_argument("-v", "--verbose", action="store_true", help="Verbose debug logging")
     args = parser.parse_args()
 
@@ -221,49 +655,103 @@ def main() -> None:
         stream=sys.stderr,
     )
 
-    # Initialize PPOConfig for 14 operators
-    config = PPOConfig(ACTION_DIM=TOTAL_OPERATORS, ROLLOUT_LENGTH=128)
+    config = PPOConfig(
+        ACTION_DIM=TOTAL_OPERATORS,
+        ROLLOUT_LENGTH=128,
+        ENTROPY_COEF=args.entropy_coef,
+        CHECKPOINT_INTERVAL_SECONDS=args.checkpoint_interval,
+    )
     agent = PPOAgent(config)
 
-    if args.checkpoint and os.path.exists(args.checkpoint):
-        logger.info("Loading checkpoint from %s", args.checkpoint)
-        agent.load(args.checkpoint)
+    # PPO-11 Step 2: Explicit initialization behaviour (fail fast on invalid load checkpoint)
+    if args.load_checkpoint:
+        if not os.path.isfile(args.load_checkpoint):
+            logger.error("Load checkpoint file does not exist: %s", args.load_checkpoint)
+            sys.exit(1)
+        try:
+            t_load = time.monotonic()
+            agent.load(args.load_checkpoint, expected_environment="live_afl")
+            load_ms = (time.monotonic() - t_load) * 1000.0
+            logger.info(
+                "Restored live PPOAgent from %s (step=%d, global_epoch=%d, %.1f ms)",
+                args.load_checkpoint,
+                agent.policy_version,
+                agent.global_epoch,
+                load_ms,
+            )
+        except Exception as exc:
+            logger.error("Failed to restore PPO checkpoint %s: %s", args.load_checkpoint, exc)
+            sys.exit(1)
+    else:
+        logger.info(
+            "Initialized fresh PPOAgent (action_dim=%d, entropy_coef=%.4f, target_kl=%.4f)",
+            config.ACTION_DIM,
+            config.ENTROPY_COEF,
+            config.TARGET_KL,
+        )
 
-    trainer = None
-    if not args.no_train:
-        trainer = BackgroundTrainer(agent)
-        logger.info("Online training enabled with background worker.")
+    metrics_dir = args.metrics_dir
+    if not metrics_dir and args.save_checkpoint:
+        metrics_dir = os.path.join(os.path.dirname(os.path.abspath(args.save_checkpoint)), "..", "metrics")
+        metrics_dir = os.path.abspath(metrics_dir)
 
-    # Warm up PyTorch policy network so the first client request experiences sub-millisecond latency
+    metrics_recorder = PPOMetricsRecorder(metrics_dir=metrics_dir) if metrics_dir else None
+    ckpt_manager = (
+        PeriodicCheckpointManager(args.save_checkpoint, config)
+        if args.save_checkpoint and not args.no_train
+        else None
+    )
+
+    # Warm up PyTorch policy network without mutating normalizer or action monitoring stats
     dummy_state = np.zeros(config.STATE_DIM, dtype=np.float32)
-    agent.select_action(dummy_state, deterministic=False)
+    agent.select_action(dummy_state, deterministic=False, record_stats=False)
+    agent.pop_collection_monitoring()
     logger.info("PyTorch policy network warmed up.")
 
     server = IPCServer(socket_path=args.sock)
+    stop_event = threading.Event()
 
-    def _shutdown(signum, frame):
-        logger.info("Received signal %d, shutting down cleanly...", signum)
-        if trainer:
-            trainer.stop()
-        if args.checkpoint:
-            os.makedirs(os.path.dirname(os.path.abspath(args.checkpoint)), exist_ok=True)
-            agent.save(args.checkpoint)
-            logger.info("Saved checkpoint to %s", args.checkpoint)
-        server.close()
-        sys.exit(0)
+    # PPO-11 Step 6 & 8: Deferred signal handler so in-flight synchronous updates finish cleanly
+    def _request_shutdown(signum: int, _frame: Any) -> None:
+        logger.info("Received signal %d; requesting orderly shutdown after active boundary...", signum)
+        stop_event.set()
 
-    signal.signal(signal.SIGINT, _shutdown)
-    signal.signal(signal.SIGTERM, _shutdown)
+    signal.signal(signal.SIGINT, _request_shutdown)
+    signal.signal(signal.SIGTERM, _request_shutdown)
 
     server.start()
-    logger.info("PPO Learning Daemon ready on %s", args.sock)
+    logger.info(
+        "PPO Learning Daemon ready on %s (mode=%s, save_ckpt=%s, metrics_dir=%s)",
+        args.sock,
+        "inference-only" if args.no_train else "synchronous-train",
+        args.save_checkpoint or "none",
+        metrics_dir or "none",
+    )
 
-    while True:
-        client_res = server.accept(timeout=1.0)
-        if client_res is None:
-            continue
-        conn, addr = client_res
-        handle_client(conn, agent, config, trainer, args.verbose)
+    try:
+        while not stop_event.is_set():
+            client_res = server.accept(timeout=0.5)
+            if client_res is None:
+                continue
+            conn, _addr = client_res
+            res = handle_client(
+                conn=conn,
+                agent=agent,
+                config=config,
+                enable_training=not args.no_train,
+                verbose=args.verbose,
+                metrics_recorder=metrics_recorder,
+                ckpt_manager=ckpt_manager,
+                stop_event=stop_event,
+            )
+            if res["failed_updates"] > 0:
+                logger.error("Stopping daemon due to unrecoverable PPO training failure.")
+                break
+    finally:
+        if ckpt_manager is not None:
+            ckpt_manager.save_final(agent)
+        server.close()
+        logger.info("PPO Learning Daemon shut down cleanly.")
 
 
 if __name__ == "__main__":

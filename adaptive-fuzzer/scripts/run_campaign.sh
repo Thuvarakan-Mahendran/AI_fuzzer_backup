@@ -32,7 +32,10 @@ RESEARCH_DIR="$(dirname "$PROJECT_DIR")"
 # Target selection
 TARGET="${1:-base64}"
 DURATION="${2:-43200}"  # Default 12 hours (43,200s) per base paper Figure 4
-OUT_DIR="${3:-${PROJECT_DIR}/fuzzing_out/campaign_${TARGET}}"
+RUN_ID="$(date +%Y%m%d_%H%M%S)_$$"
+OUT_DIR="${3:-${PROJECT_DIR}/fuzzing_out/campaign_${TARGET}_${RUN_ID}}"
+CKPT_DIR="${OUT_DIR}/checkpoints"
+METRICS_DIR="${OUT_DIR}/metrics"
 
 # Socket paths
 AI_SOCK="/tmp/afl_ai_bridge.sock"
@@ -131,10 +134,21 @@ cleanup() {
 
 trap cleanup EXIT INT TERM
 
+# Prepare per-campaign directories before starting learning daemons (PPO-8 & PPO-11)
+mkdir -p "$CKPT_DIR" "$METRICS_DIR" "${PROJECT_DIR}/logs"
+
+PPO_EXTRA_ARGS=()
+if [ -n "${PPO_LOAD_CHECKPOINT:-}" ]; then
+    PPO_EXTRA_ARGS+=(--load-checkpoint "$PPO_LOAD_CHECKPOINT")
+fi
+
 # 1. Start PPO Daemon (Background)
 echo "[1/4] Starting PPO Mutation Scheduler daemon..."
 python3 "${RESEARCH_DIR}/ppo_scheduler/ppo_daemon.py" \
     --sock "$AI_SOCK" \
+    --save-checkpoint "${CKPT_DIR}/ppo_final.pt" \
+    --metrics-dir "${METRICS_DIR}" \
+    "${PPO_EXTRA_ARGS[@]}" \
     > "${PROJECT_DIR}/logs/ppo_daemon_${TARGET}.log" 2>&1 &
 PPO_PID=$!
 

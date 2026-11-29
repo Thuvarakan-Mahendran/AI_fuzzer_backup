@@ -109,3 +109,19 @@ def test_coverage_bits_binary(env, cfg):
         state = next_state
         if done:
             break
+
+
+def test_default_14_actions_and_reserved_slots():
+    """Verify MockMutationEnvironment supports all 14 default actions and leaves slots 14..15 zeroed (PPO-12)."""
+    cfg14 = PPOConfig()
+    assert cfg14.ACTION_DIM == 14
+    env14 = MockMutationEnvironment(cfg14, max_steps=30, rng_seed=7)
+    env14.reset()
+    for action in range(14):
+        state, reward, _, _ = env14.step(action)
+        validate_state(state, action_dim=14)
+        assert np.isfinite(reward)
+        # Reserved slots 14 and 15 in usage [128:144], success [144:160], last_op [160:176] stay 0.0
+        assert state[142] == 0.0 and state[143] == 0.0
+        assert state[158] == 0.0 and state[159] == 0.0
+        assert state[174] == 0.0 and state[175] == 0.0

@@ -57,7 +57,10 @@ TELEM_SEED_AGE              = 14
 TELEM_RESERVED              = 15
 
 # ---------------------------------------------------------------------------
-# Per-operator simulated properties
+# Per-operator simulated properties (PPO-12 Step 2)
+# Active synthetic operators occupy indices 0..13 (matching DEFAULT_ACTION_DIM=14);
+# indices 14..15 are reserved entries for optional 15/16-action unit tests and
+# remain 0.0 in the 16-slot operator feature blocks under default ACTION_DIM=14.
 # Operators with lower index tend to discover coverage faster; index 3 and 7
 # have elevated crash probability to allow tests to verify crash bonuses.
 # ---------------------------------------------------------------------------

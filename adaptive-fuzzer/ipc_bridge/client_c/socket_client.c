@@ -153,16 +153,26 @@ int ipc_client_recv_mut_resp(ipc_client_t *client, struct mut_response_msg *resp
     if (!client || !client->connected || client->sock_fd < 0 || !resp)
         return 0;
 
-    ssize_t recvd = recv(client->sock_fd, resp, sizeof(*resp), 0);
+    ssize_t recvd;
+    do {
+        recvd = recv(client->sock_fd, resp, sizeof(*resp), 0);
+    } while (recvd < 0 && errno == EINTR);
+
     if (recvd <= 0) {
-        if (recvd == 0 || (recvd < 0 && (errno == ECONNRESET || errno == ENOTCONN))) {
+        /* Close on disconnect OR receive timeout (EAGAIN/EWOULDBLOCK) so a
+         * delayed server reply cannot remain unread and desynchronize subsequent
+         * synchronous request-response pairs (PPO-5 & PPO-6 Step 4). */
+        if (recvd == 0 || (recvd < 0 && (errno == ECONNRESET || errno == ENOTCONN ||
+                                         errno == EAGAIN || errno == EWOULDBLOCK))) {
             handle_transport_error(client);
         }
         return 0;
     }
 
-    if (recvd != (ssize_t)sizeof(*resp) || resp->type != MSG_MUT_RESP)
+    if (recvd != (ssize_t)sizeof(*resp) || resp->type != MSG_MUT_RESP) {
+        handle_transport_error(client);
         return 0;
+    }
 
     return 1;
 }

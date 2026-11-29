@@ -129,3 +129,29 @@ def test_slice_lengths():
     assert len(range(*SUCCESS_SLICE.indices(192)))  == 16
     assert len(range(*LAST_OP_SLICE.indices(192)))  == 16
     assert len(range(*TELEM_SLICE.indices(192)))    == 16
+
+
+def test_frozen_rollout_normalizer_until_snapshot_commit():
+    """StatePreprocessor keeps active normalizer frozen mid-rollout until commit_normalizer_snapshot() (PPO-5/6)."""
+    from ppo_scheduler.state_preprocessor import StatePreprocessor
+
+    cfg = PPOConfig(ACTION_DIM=14)
+    prep = StatePreprocessor(cfg)
+    prep.train_mode()
+
+    s1 = make_valid_state(action_dim=14)
+    s2 = make_valid_state(action_dim=14)
+    s2[128] = 0.9
+
+    # Repeated normalization of s1 before commit must return identical values even after s2 is staged
+    out_before = prep.normalize(s1, record_stats=True)
+    _ = prep.normalize(s2, record_stats=True)
+    out_still_frozen = prep.normalize(s1, record_stats=False)
+    assert np.allclose(out_before, out_still_frozen)
+    assert prep.normalizer_version == 0
+
+    # After snapshot commit, active normalizer reflects staged statistics
+    new_ver = prep.commit_normalizer_snapshot()
+    assert new_ver == 1
+    out_after_commit = prep.normalize(s1, record_stats=False)
+    assert not np.allclose(out_before[128:], out_after_commit[128:])

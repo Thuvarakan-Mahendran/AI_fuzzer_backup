@@ -73,3 +73,13 @@ def test_invalid_state_dim_wrong_shape(cfg):
     x = torch.zeros(1, 100)   # wrong dim
     with pytest.raises(RuntimeError):
         actor(x)
+
+
+def test_default_14_action_network_shapes():
+    """Default PPOConfig produces 14-action Actor outputs matching live fuzzer (PPO-12)."""
+    cfg14 = PPOConfig()
+    actor = Actor(cfg14)
+    critic = Critic(cfg14)
+    x = torch.zeros(8, 192)
+    assert actor(x).shape == (8, 14)
+    assert critic(x).shape == (8, 1)

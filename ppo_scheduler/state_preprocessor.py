@@ -279,16 +279,39 @@ def validate_state(state: np.ndarray, action_dim: int = 16) -> None:
 
 
 # ---------------------------------------------------------------------------
-# State preprocessor (§11)
+# Live Telemetry Slot Indices (DOC-1 Step 1 – mirrors aggregator.h)
+# ---------------------------------------------------------------------------
+
+LIVE_TELEM_COV_DENSITY       = 0
+LIVE_TELEM_RECENT_COV_GAIN   = 1
+LIVE_TELEM_COV_GAIN_EMA      = 2
+LIVE_TELEM_NOVELTY_RATE      = 3
+LIVE_TELEM_CRASH_COUNT_NORM  = 4
+LIVE_TELEM_CRASH_RATE        = 5
+LIVE_TELEM_RECENT_REWARD     = 6
+LIVE_TELEM_EXECS_SINCE_COV   = 7
+LIVE_TELEM_SEED_EXEC_PROG    = 8
+LIVE_TELEM_SEED_NOVELTY_RATE = 9
+LIVE_TELEM_QUEUE_DEPTH      = 10
+LIVE_TELEM_CYCLES_WO_FINDS  = 11
+LIVE_TELEM_HANG_COUNT_NORM  = 12
+LIVE_TELEM_SEED_LEN_NORM    = 13
+LIVE_TELEM_SEED_EXEC_US     = 14
+LIVE_TELEM_RESERVED         = 15
+
+
+# ---------------------------------------------------------------------------
+# State preprocessor (§11 & PPO-5/PPO-6 Step 2 Frozen Rollout Normalizer)
 # ---------------------------------------------------------------------------
 
 class StatePreprocessor:
     """Validates and normalizes 192-D states before feeding the network.
 
     Binary coverage (state[0:128]) is never modified.
-    Continuous features (state[128:192]) are normalized with running stats.
-
-    Normalization statistics are updated only during training, not evaluation.
+    Continuous features (state[128:192]) are normalized using a frozen
+    rollout-level RunningNormalizer (`_normalizer`), while new observations
+    during training rollouts accumulate into `_staging_normalizer` and are
+    activated only at rollout boundaries via `commit_normalizer_snapshot()`.
 
     Args:
         config: PPOConfig instance.
@@ -300,29 +323,43 @@ class StatePreprocessor:
     def __init__(self, config: PPOConfig) -> None:
         self._config = config
         self._normalizer = RunningNormalizer(dim=self.CONTINUOUS_DIM)
+        self._staging_normalizer = RunningNormalizer(dim=self.CONTINUOUS_DIM)
+        self._normalizer_version: int = 0
         self._training = True
 
+    @property
+    def normalizer_version(self) -> int:
+        """Current committed normalization snapshot version."""
+        return self._normalizer_version
+
     def train_mode(self) -> None:
-        """Enable running-stats updates (training)."""
+        """Enable staging running-stats accumulation (training)."""
         self._training = True
 
     def eval_mode(self) -> None:
-        """Freeze normalization statistics (evaluation)."""
+        """Freeze normalization statistics completely (evaluation)."""
         self._training = False
 
     def validate(self, state: np.ndarray) -> None:
         """Validate a 192-D state.  Raises on violation."""
         validate_state(state, action_dim=self._config.ACTION_DIM)
 
-    def normalize(self, state: np.ndarray) -> np.ndarray:
-        """Return a normalized copy of the state.
+    def normalize(
+        self,
+        state: np.ndarray,
+        record_stats: Optional[bool] = None,
+    ) -> np.ndarray:
+        """Return a normalized copy of the state using the frozen rollout normalizer.
 
-        Coverage bits are unchanged.  Continuous features are Z-scored.
-
-        If in training mode, updates running statistics before normalizing.
+        Coverage bits are unchanged.  Continuous features are Z-scored using
+        `self._normalizer` (unchanged throughout the rollout).  When `record_stats`
+        (or `self._training` when `record_stats` is None) is True, incoming raw
+        continuous features accumulate into `self._staging_normalizer` for
+        activation at the next rollout boundary.
 
         Args:
-            state: Valid 192-D float32 array.
+            state:        Valid 192-D float32 array.
+            record_stats: Override whether to accumulate into staging normalizer.
 
         Returns:
             New 192-D float32 array.
@@ -330,28 +367,37 @@ class StatePreprocessor:
         out = state.copy().astype(np.float32)
 
         continuous = out[self.CONTINUOUS_SLICE]
-        if self._training:
-            self._normalizer.update(continuous)
+        should_record = self._training if record_stats is None else bool(record_stats)
+        if should_record:
+            self._staging_normalizer.update(continuous)
         out[self.CONTINUOUS_SLICE] = self._normalizer.normalize(continuous)
         return out
 
-    def process(self, state: np.ndarray) -> torch.Tensor:
-        """Validate, normalize, and convert to a float32 torch.Tensor.
-
-        Args:
-            state: Raw 192-D numpy array.
-
-        Returns:
-            torch.Tensor of shape (192,), dtype=torch.float32.
-        """
+    def process(
+        self,
+        state: np.ndarray,
+        record_stats: Optional[bool] = None,
+    ) -> torch.Tensor:
+        """Validate, normalize with frozen rollout stats, and convert to float32 Tensor."""
         self.validate(state)
-        normed = self.normalize(state)
+        normed = self.normalize(state, record_stats=record_stats)
         return torch.from_numpy(normed)
 
+    def commit_normalizer_snapshot(self) -> int:
+        """Activate staged normalization statistics for the next rollout (PPO-5/6 Step 2)."""
+        self._normalizer.load_state_dict(self._staging_normalizer.state_dict())
+        self._normalizer_version += 1
+        return self._normalizer_version
+
+    def discard_staging_snapshot(self) -> None:
+        """Revert staged statistics back to the last committed rollout snapshot."""
+        self._staging_normalizer.load_state_dict(self._normalizer.state_dict())
+
     def state_dict(self) -> Dict:
-        """Return serializable normalization statistics."""
+        """Return serializable committed normalization statistics."""
         return self._normalizer.state_dict()
 
     def load_state_dict(self, d: Dict) -> None:
-        """Restore normalization statistics from a checkpoint."""
+        """Restore normalization statistics into both active and staging normalizers."""
         self._normalizer.load_state_dict(d)
+        self._staging_normalizer.load_state_dict(d)

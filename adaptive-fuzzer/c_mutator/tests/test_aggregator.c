@@ -357,6 +357,153 @@ static int test_rew4_state_decoupling(void)
     return 0;
 }
 
+/* ---- Test 9: DOC-1 Enriched 64-D operator blocks & reserved slots ----- */
+
+static int test_doc1_enriched_state_blocks(void)
+{
+    aggregator_t agg;
+    agg_init(&agg);
+
+    uint8_t bm0[AFL_BITMAP_BYTES], bm1[AFL_BITMAP_BYTES];
+    memset(bm0, 0, sizeof(bm0));
+    memset(bm1, 0, sizeof(bm1));
+    bm1[50] = 1; /* 1 new bit */
+
+    afl_snapshot_t s0 = { .trace_bits = bm0, .bitmap_size = AFL_BITMAP_BYTES, .current_entry = 0 };
+    afl_snapshot_t s1 = { .trace_bits = bm1, .bitmap_size = AFL_BITMAP_BYTES, .current_entry = 0 };
+
+    /* Step 0 (dry-run before any operator completed): last-op block must be all-zero */
+    float r0 = agg_compute_reward(&agg, &s0);
+    struct mut_request_msg m0;
+    agg_build_mut_request(&agg, &s0, r0, &m0);
+    for (int i = 0; i < 16; i++) {
+        if (m0.history_vec[HIST_LAST_OP_OFFSET + i] != 0.0f)
+            FAIL("test_doc1_enriched_state_blocks", "Initial last-op slice must be all-zero");
+    }
+
+    /* Step 1: Operator 5 executes and discovers new coverage (bm1) */
+    float r1 = agg_compute_reward(&agg, &s1);
+    (void)r1;
+    agg_update_history(&agg, 5);
+    if (!floats_close(agg.history[HIST_USAGE_OFFSET + 5], 1.0f - USAGE_EMA_BETA, 1e-6f))
+        FAIL("test_doc1_enriched_state_blocks", "Bounded usage EMA mismatch after 1st op");
+    if (!floats_close(agg.history[HIST_SUCCESS_OFFSET + 5], 1.0f - SUCCESS_EMA_BETA, 1e-6f))
+        FAIL("test_doc1_enriched_state_blocks", "Success EMA mismatch on coverage gain");
+    if (agg.op_exec_counts[5] != 1 || agg.op_exec_counts[2] != 0)
+        FAIL("test_doc1_enriched_state_blocks", "op_exec_counts must distinguish tested vs untested");
+    if (agg.history[HIST_LAST_OP_OFFSET + 5] != 1.0f)
+        FAIL("test_doc1_enriched_state_blocks", "last-op one-hot not set at index 5");
+
+    /* Step 2: Operator 5 executes again with 0 new coverage -> success EMA decays, last-op stays 5;
+     * then Operator 2 executes with 0 new coverage -> op 5 success EMA unchanged, last-op moves to 2 */
+    float r2 = agg_compute_reward(&agg, &s1);
+    (void)r2;
+    agg_update_history(&agg, 5);
+    float op5_succ_after_fail = agg.history[HIST_SUCCESS_OFFSET + 5];
+    if (op5_succ_after_fail >= (1.0f - SUCCESS_EMA_BETA))
+        FAIL("test_doc1_enriched_state_blocks", "Op 5 success EMA must decay on zero-coverage step");
+
+    agg_compute_reward(&agg, &s1);
+    agg_update_history(&agg, 2);
+    if (!floats_close(agg.history[HIST_SUCCESS_OFFSET + 5], op5_succ_after_fail, 1e-7f))
+        FAIL("test_doc1_enriched_state_blocks", "Non-executed operator success EMA must stay unchanged");
+    if (agg.history[HIST_LAST_OP_OFFSET + 5] != 0.0f || agg.history[HIST_LAST_OP_OFFSET + 2] != 1.0f)
+        FAIL("test_doc1_enriched_state_blocks", "last-op one-hot must move cleanly from 5 to 2");
+
+    /* Verify reserved slots across all blocks stay strictly 0.0f */
+    if (agg.history[14] != 0.0f || agg.history[15] != 0.0f ||
+        agg.history[30] != 0.0f || agg.history[31] != 0.0f ||
+        agg.history[46] != 0.0f || agg.history[47] != 0.0f ||
+        agg.history[HIST_TELEM_OFFSET + LIVE_TELEM_RESERVED] != 0.0f)
+        FAIL("test_doc1_enriched_state_blocks", "Reserved slots must remain 0.0f");
+
+    PASS("test_doc1_enriched_state_blocks");
+    return 0;
+}
+
+/* ---- Test 10: DOC-1 Real campaign telemetry & seed-local reset -------- */
+
+static int test_doc1_telemetry_and_seed_reset(void)
+{
+    aggregator_t agg;
+    agg_init(&agg);
+
+    uint8_t bm[AFL_BITMAP_BYTES];
+    memset(bm, 0, sizeof(bm));
+    bm[7] = 0x0F; /* 4 bits set */
+
+    afl_snapshot_t s1 = {
+        .trace_bits       = bm,
+        .bitmap_size      = AFL_BITMAP_BYTES,
+        .saved_crashes    = 2,
+        .saved_hangs      = 1,
+        .current_entry    = 0,
+        .queued_items     = 250,
+        .cycles_wo_finds  = 5,
+        .cur_seed_len     = 1024,
+        .cur_seed_exec_us = 2500,
+    };
+
+    float r1 = agg_compute_reward(&agg, &s1);
+    agg_update_history(&agg, 1);
+
+    struct mut_request_msg m1;
+    agg_build_mut_request(&agg, &s1, r1, &m1);
+
+    const float *telem = &m1.history_vec[HIST_TELEM_OFFSET];
+    if (telem[LIVE_TELEM_COV_DENSITY] <= 0.0f || telem[LIVE_TELEM_COV_DENSITY] > 1.0f)
+        FAIL("test_doc1_telemetry_and_seed_reset", "COV_DENSITY out of (0, 1]");
+    if (!floats_close(telem[LIVE_TELEM_QUEUE_DEPTH], 0.25f, 1e-5f))
+        FAIL("test_doc1_telemetry_and_seed_reset", "QUEUE_DEPTH scaling mismatch");
+    if (!floats_close(telem[LIVE_TELEM_SEED_LEN_NORM], 0.25f, 1e-5f))
+        FAIL("test_doc1_telemetry_and_seed_reset", "SEED_LEN_NORM scaling mismatch");
+    if (telem[LIVE_TELEM_SEED_EXEC_PROG] <= 0.0f)
+        FAIL("test_doc1_telemetry_and_seed_reset", "SEED_EXEC_PROG should be > 0 after op on seed 0");
+
+    /* Switch to seed 1 -> seed-local progress must reset to 0.0f */
+    afl_snapshot_t s2 = s1;
+    s2.current_entry = 1;
+    float r2 = agg_compute_reward(&agg, &s2);
+    agg_update_history(&agg, 3);
+    struct mut_request_msg m2;
+    agg_build_mut_request(&agg, &s2, r2, &m2);
+    if (m2.history_vec[HIST_TELEM_OFFSET + LIVE_TELEM_SEED_EXEC_PROG] != 0.0f)
+        FAIL("test_doc1_telemetry_and_seed_reset", "Seed-local progress must reset to 0 on seed switch");
+
+    PASS("test_doc1_telemetry_and_seed_reset");
+    return 0;
+}
+
+/* ---- Test 11: PPO-9 Disaggregated outcome fields in MSG_MUT_REQ ------- */
+
+static int test_ppo9_mut_req_outcome_fields(void)
+{
+    if (sizeof(struct mut_request_msg) != 283)
+        FAIL("test_ppo9_mut_req_outcome_fields", "sizeof(struct mut_request_msg) must be 283 bytes");
+
+    aggregator_t agg;
+    agg_init(&agg);
+
+    uint8_t bm0[AFL_BITMAP_BYTES], bm1[AFL_BITMAP_BYTES];
+    memset(bm0, 0, sizeof(bm0));
+    memset(bm1, 0, sizeof(bm1));
+    bm1[0] = 0x07; /* 3 novel bits */
+
+    afl_snapshot_t s0 = { .trace_bits = bm0, .bitmap_size = AFL_BITMAP_BYTES, .saved_crashes = 0 };
+    afl_snapshot_t s1 = { .trace_bits = bm1, .bitmap_size = AFL_BITMAP_BYTES, .saved_crashes = 1 };
+
+    agg_compute_reward(&agg, &s0);
+    float r1 = agg_compute_reward(&agg, &s1);
+
+    struct mut_request_msg msg;
+    agg_build_mut_request(&agg, &s1, r1, &msg);
+    if (msg.delta_edges != 3 || msg.found_crash != 1)
+        FAIL("test_ppo9_mut_req_outcome_fields", "delta_edges=3 and found_crash=1 expected in MSG_MUT_REQ");
+
+    PASS("test_ppo9_mut_req_outcome_fields");
+    return 0;
+}
+
 /* ---- Main ------------------------------------------------------------- */
 
 int main(void)
@@ -371,10 +518,13 @@ int main(void)
     failures += test_build_mut_request();
     failures += test_rew2_alternating_paths();
     failures += test_rew4_state_decoupling();
+    failures += test_doc1_enriched_state_blocks();
+    failures += test_doc1_telemetry_and_seed_reset();
+    failures += test_ppo9_mut_req_outcome_fields();
 
     if (failures == 0) {
-        printf("\n[PASS] Aggregator synthetic unit tests succeeded. (%d/8)\n",
-               8 - failures);
+        printf("\n[PASS] Aggregator synthetic unit tests succeeded. (%d/11)\n",
+               11 - failures);
         return 0;
     } else {
         fprintf(stderr, "\n[FAIL] %d test(s) failed.\n", failures);
