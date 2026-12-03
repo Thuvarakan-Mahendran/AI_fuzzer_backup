@@ -719,3 +719,69 @@ Because several solutions in [`PPO_Recommended_Solutions.md`](file:///home/capta
    - Raise `SO_RCVTIMEO` in `mutator.c` (`>= 5000` ms), reorder `buffer.add()` before `select_action()` in `ppo_daemon.py` with staged `RunningNormalizer` snapshots (`PPO-5 & PPO-6`), add full-rollout non-negative `approx_kl` early stopping (`TARGET_KL = 0.02`, `PPO-7`), and log/persist per-epoch and per-rollout CSV metrics (`PPO-8`). *(Retain categorical PPO per `PPO-1`.)*
 3. **Stage 3 — Action/Outcome Diagnostics & Enriched 64-D Live State (`PPO-9` + `DOC-1`):**
    - Expose `delta_edges`/`found_crash` (in `MSG_MUT_REQ` or alongside `DOC-1`), add 1,280-decision operator histograms & outcome attribution while keeping `ENTROPY_COEF = 0.01` (`PPO-9`), and incrementally populate the 4×16 history/telemetry layout in `aggregator.c` with a bumped state-schema version (`DOC-1`).
+
+## Environment issues compared with the base paper — 30 November 2026 recheck
+
+The most consequential change since the earlier review is in **ENV-4**. The live PPO daemon now records training metrics and operator outcomes, and the repository includes a loss-plotting tool. The campaign still lacks the complete evaluation needed for the paper's five outcome measures. The ENV proposals are in §3 of the environment review. The PPO review documents implemented scheduler changes relevant to ENV-1, ENV-3 and ENV-4. [Environment proposals](environmentIssues.md) · [PPO changes](PPOIssues.md) · [Paper §III–IV](basePaper.md)
+
+Each tag rates the **current implementation** on the named aspect. 🟢 means compatible with the paper, including choices it leaves open. 🔴 identifies a difference or a missing capability needed for reproduction. The verdict following each finding rates the proposed remedy. These findings use source inspection and the current build inventory. Throughput, build success and benchmark outcomes have not been remeasured.
+
+### ENV-1 — Synchronous communication and throughput
+
+🟢 **Aligns on UNIX socket integration.** C still waits for a Python reply per mutation. At a full rollout the daemon now performs the PPO update synchronously before selecting the next action. The longer default timeout of 10 seconds gives the update time to finish, but it cannot shorten inference or eliminate all timeouts. The older round-trip measurements describe an earlier implementation. The paper's 120 and 200 cases/s in Table IV are emulated campaign results. [Mutator](adaptive-fuzzer/c_mutator/mutator.c) · [Timeout](adaptive-fuzzer/c_mutator/mutator.h) · [Daemon](ppo_scheduler/ppo_daemon.py)
+
+**Solution verdict.** Keep the current transport for the paper comparison and measure baseline and adaptive throughput on the same emulated target. Treat local inference and batched feedback as a separate performance experiment. It changes the transport and timing of policy updates. The proposed native inference time and the effect on whole-campaign throughput remain estimates.
+
+### ENV-2 — The available mutation operators
+
+🟢 **Aligns on selecting mutation strategies, with the exact pool unspecified.** The launcher enables custom-mutator-only mode and the C dispatcher implements 14 operators. Section III-B.1 names an AFL++ operator pool but leaves its membership open. Changing that pool changes what the scheduler can choose, which complicates attribution of a benchmark gain. [Launcher](adaptive-fuzzer/scripts/run_campaign.sh) · [Operator dispatcher](adaptive-fuzzer/c_mutator/operators.c)
+
+**Solution verdict.** Accept the proposed random-scheduler comparison with both arms using the same operators, DL seed policy and execution budget. Disabling DL in only one arm introduces a second difference. Treat operator enrichment as a separate experiment. Also correct the guide's configuration assumption: this bundled AFL++ checks whether the custom-only variable is present, so the string value `0` still enables it. [AFL++ environment parser](AFLplusplus/src/afl-fuzz-state.c)
+
+### ENV-3 — Counting LAVA bug IDs and crashes
+
+🔴 **The current crash count cannot establish the paper's confirmed-bug total.** The safe LAVA sources print a bug ID when a condition is met. The reporting function then returns to its caller. The PPO daemon can now attribute a reported crash to an executed operator, but a printed ID alone does not increment AFL++'s saved-crash counter. The message also does not establish the eventual process exit status. [Example LAVA reporter](adaptive-fuzzer/targets/lava_m/base64/coreutils-8.24-lava-safe/src/base64.c) · [PPO outcome recording](ppo_scheduler/ppo_daemon.py)
+
+**Solution verdict.** Accept distinct validated IDs per utility and first-observation times as the basis for bug and latency reporting. Label a tally from saved inputs as a lower bound because an input can print an ID without being retained. A forced-signal build changes both execution and the reward observed by the learner. Report it as a separate experiment if used.
+
+### ENV-4 — Reproducing the paper's measurements
+
+🔴 **Campaign evaluation is partially implemented.** Epoch and rollout CSVs, operator outcome telemetry and a plotting script now support inspection of PPO loss for Figure 5. Figure 4 needs a coverage timeline. Figure 6 compares several fuzzers across multiple outcomes. Neither follows from a PPO loss curve. [Metrics recorder](ppo_scheduler/ppo_daemon.py) · [Plotting tool](ppo_scheduler/plot_metrics.py) · [Paper figures and metric definitions](basePaper.md)
+
+**Solution verdict.** Accept the proposed campaign evaluator with explicit definitions. Record the coverage numerator and denominator, productive mutations divided by generated mutations, distinct confirmed bugs, elapsed time to first confirmed bug, and executions per second. A raw edge count cannot supply a basic-block coverage percentage, and first saved crash time can miss an earlier printed LAVA ID. Retain runs that end without a confirmed bug in the time analysis. Matched repeated trials with a reported spread support comparison. Five trials is a project choice.
+
+### ENV-5 — Running the embedded targets
+
+🔴 **The shared launcher cannot reproduce the embedded setup.** Every target branch points to a native binary, and the final invocation selects native execution. Cross-compilation rules and emulator binaries exist elsewhere in the project. A native UART or Modbus run therefore supplies different evidence from the paper's persistent QEMU experiment. [Launcher](adaptive-fuzzer/scripts/run_campaign.sh) · [Build rules](adaptive-fuzzer/Makefile) · [Persistent-mode notes](adaptive-fuzzer/persistentMode.md)
+
+**Solution verdict.** Accept architecture selection for supported target/architecture pairs. The proposed launcher fragment selects a cross binary and emulator. Persistent execution still needs to be established for that specific binary. Record the selected target, emulator and observed execution mode with the result.
+
+### ENV-6 — Missing staged executables
+
+🔴 **The checkout cannot currently launch the full benchmark set.** The native output directory contains base64, UART and Modbus. The paths for md5sum, uniq and who are absent, as is the RISC-V target output directory. The RISC-V emulator directory is present. The Makefile defines the missing target builds. [Build inventory](adaptive-fuzzer/build) · [Makefile](adaptive-fuzzer/Makefile)
+
+**Solution verdict.** Accept building and staging the targets from the existing rules. Verify each staged executable's architecture and usability before counting it in the reproduction. Adding an architecture selector addresses ENV-5 but cannot supply a missing executable.
+
+### ENV-7 — Emulator version and architecture fidelity
+
+🔴 **The QEMU version and ARM target differ from the reported setup.** The bundled source identifies itself as 5.2.50, while the paper specifies 7.2. The Makefile builds Linux ARM executables using a hard-float Linux toolchain. The paper names Cortex-M3 and user-mode emulation without explaining how that combination was realized. Its RISC-V description leaves the bit width open, so RV64 alone does not establish a deviation. [QEMU version](AFLplusplus/qemu_mode/qemuafl/VERSION) · [Cross compilers](adaptive-fuzzer/Makefile) · [Paper §III](basePaper.md)
+
+**Solution verdict.** The guide documents the discrepancy without a dedicated replacement recipe. Report the current platform as a Linux user-mode approximation. For version fidelity, identify and validate the actual 7.2-based emulator used with AFL++. A version change alone cannot establish Cortex-M3 equivalence.
+
+### ENV-8 — Fault detection across architectures
+
+🟢 **Compatible with the paper's unspecified sanitizer policy.** Native UART and Modbus builds use AddressSanitizer. Their static cross-build rules omit it. This affects which errors become visible and how much execution costs. LAVA uses separate flags. [Native, cross and LAVA rules](adaptive-fuzzer/Makefile)
+
+**Solution verdict.** Accept shared harness assertions for the specific conditions they check. Identical assertions still leave native ASan with additional detection capabilities. The proposed native build without ASan is useful for a controlled comparison. Report both build configurations and keep instrumentation matched between baseline and adaptive runs within each architecture.
+
+### ENV-9 — Bypassing host checks
+
+🟢 **Compatible with the paper's unspecified host-check policy.** The launcher sets both the crash-handler and CPU-frequency check bypasses. These flags suppress checks. They do not show whether the host actually lost a crash or changed frequency during a run. [Launcher](adaptive-fuzzer/scripts/run_campaign.sh) · [AFL++ startup checks](AFLplusplus/src/afl-fuzz-init.c)
+
+**Solution verdict.** Accept a preflight that records the actual crash handler and CPU governor, with explicit opt-in for bypasses. The guide's suggested configuration changes affect the whole host. Make them optional, preserve previous settings, and apply equivalent conditions to both comparison arms.
+
+### ENV-10 — A global 256-byte limit
+
+🔴 **The custom mutation path truncates representative benchmark inputs.** The current C code allocates a 256-byte buffer and clips both its input copy and output. The checked-in who seed is 31,872 bytes, uniq is 6,972, and md5sum is 915. Each exceeds the limit. The original files remain intact, but a generated who input cannot hold even one record on the 384-byte layout discussed in the guide. The paper specifies these targets without describing such a restriction. [Size constant](adaptive-fuzzer/c_mutator/mutator.h) · [Mutation path](adaptive-fuzzer/c_mutator/mutator.c) · [Seed corpus](adaptive-fuzzer/corpus)
+
+**Solution verdict.** Accept a validated per-target limit that accommodates representative records, sizes the actual allocation accordingly and respects AFL++'s per-call output bound. Check the effective size against each target's corpus. The proposed 1 MiB default and Modbus override are engineering choices. Their suitability depends on the harness input contract.
