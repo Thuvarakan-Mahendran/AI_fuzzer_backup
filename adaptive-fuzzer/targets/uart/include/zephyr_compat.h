@@ -65,11 +65,26 @@
     do { } while (0)
 
 /* =========================================================================
- * Assertions
+ * Assertions (ENV-8: NDEBUG-immune cross-architecture fault checks)
  * ========================================================================= */
 
-#define __ASSERT_NO_MSG(cond)      assert(cond)
-#define __ASSERT(cond, fmt, ...)   assert(cond)
+#define __ASSERT_NO_MSG(cond)                                                 \
+    do {                                                                      \
+        if (!(cond)) {                                                        \
+            fprintf(stderr, "[UART_ASSERT] %s:%d: %s\n",                      \
+                    __FILE__, __LINE__, #cond);                               \
+            abort();                                                          \
+        }                                                                     \
+    } while (0)
+
+#define __ASSERT(cond, fmt, ...)                                              \
+    do {                                                                      \
+        if (!(cond)) {                                                        \
+            fprintf(stderr, "[UART_ASSERT] %s:%d: " fmt "\n",                 \
+                    __FILE__, __LINE__, ##__VA_ARGS__);                       \
+            abort();                                                          \
+        }                                                                     \
+    } while (0)
 
 /* =========================================================================
  * atomic_t – single-threaded fuzzer: plain int, no atomics needed

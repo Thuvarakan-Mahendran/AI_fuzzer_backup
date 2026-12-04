@@ -26,7 +26,7 @@ def env(cfg):
 
 def test_reset_returns_valid_state(env, cfg):
     state = env.reset()
-    assert state.shape == (192,)
+    assert state.shape == (198,)
     validate_state(state, action_dim=cfg.ACTION_DIM)
 
 
@@ -47,7 +47,7 @@ def test_step_returns_valid_state(env, cfg):
     for action in range(cfg.ACTION_DIM):
         env.reset()
         next_state, reward, done, info = env.step(action)
-        assert next_state.shape == (192,)
+        assert next_state.shape == (198,)
         validate_state(next_state, action_dim=cfg.ACTION_DIM)
 
 
@@ -87,12 +87,12 @@ def test_done_after_max_steps(cfg):
     assert done, "Environment should be done after max_steps"
 
 
-def test_state_dim_always_192(env, cfg):
+def test_state_dim_always_198(env, cfg):
     env.reset()
     for _ in range(30):
         action = np.random.randint(0, cfg.ACTION_DIM)
         next_state, _, done, _ = env.step(action)
-        assert next_state.shape == (192,)
+        assert next_state.shape == (198,)
         if done:
             env.reset()
 
@@ -111,17 +111,15 @@ def test_coverage_bits_binary(env, cfg):
             break
 
 
-def test_default_14_actions_and_reserved_slots():
-    """Verify MockMutationEnvironment supports all 14 default actions and leaves slots 14..15 zeroed (PPO-12)."""
-    cfg14 = PPOConfig()
-    assert cfg14.ACTION_DIM == 14
-    env14 = MockMutationEnvironment(cfg14, max_steps=30, rng_seed=7)
-    env14.reset()
-    for action in range(14):
-        state, reward, _, _ = env14.step(action)
-        validate_state(state, action_dim=14)
+def test_default_18_actions_full_slots():
+    """Verify MockMutationEnvironment supports all 18 Schema v3 actions across slots 0..17 (ENV-2)."""
+    cfg18 = PPOConfig()
+    assert cfg18.ACTION_DIM == 18
+    env18 = MockMutationEnvironment(cfg18, max_steps=30, rng_seed=7)
+    env18.reset()
+    for action in range(18):
+        state, reward, _, _ = env18.step(action)
+        validate_state(state, action_dim=18)
         assert np.isfinite(reward)
-        # Reserved slots 14 and 15 in usage [128:144], success [144:160], last_op [160:176] stay 0.0
-        assert state[142] == 0.0 and state[143] == 0.0
-        assert state[158] == 0.0 and state[159] == 0.0
-        assert state[174] == 0.0 and state[175] == 0.0
+        # LAST_OP_SLICE [164:182] reflects the executed action including newly added 32-bit/16-bit slots
+        assert state[164 + action] == 1.0

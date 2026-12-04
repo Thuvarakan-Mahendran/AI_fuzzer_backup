@@ -1,10 +1,10 @@
 """
-networks.py – Actor and Critic feed-forward networks (§12).
+networks.py – Actor and Critic feed-forward networks (§12, ENV-2 Schema v3).
 
 Architecture
 ------------
-Actor:  192 → 256 → 256 → ACTION_DIM  (outputs logits for Categorical)
-Critic: 192 → 256 → 256 → 1           (outputs scalar V(s))
+Actor:  STATE_DIM (198) → 256 → 256 → ACTION_DIM (18)  (logits for Categorical)
+Critic: STATE_DIM (198) → 256 → 256 → 1                (scalar V(s))
 
 Restrictions (§12, §31)
 -----------------------

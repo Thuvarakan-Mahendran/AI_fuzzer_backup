@@ -62,60 +62,84 @@ logger = logging.getLogger("dl_daemon")
 class ActiveSeedRound:
     """Tracks feedback and accumulated metrics for a seed's active fuzzing round (DL-7 Option C)."""
 
-    def __init__(self, seed_id: int, tokens: torch.LongTensor, length: int) -> None:
+    def __init__(
+        self,
+        seed_id: int,
+        tokens: torch.LongTensor,
+        length: int,
+        reward_mode: str = "crash_only",
+    ) -> None:
         self.seed_id: int = seed_id
         self.tokens: torch.LongTensor = tokens
         self.length: int = length
+        self.reward_mode: str = reward_mode
         self.accumulated_edges: int = 0
         self.found_crash: int = 0
+        self.found_new_bug: int = 0
         self.exec_count: int = 0
 
-    def add_feedback(self, delta_edges: int, crash: int) -> None:
+    def add_feedback(self, delta_edges: int, crash: int, new_bug: int = 0) -> None:
         """Accumulate feedback from one mutation execution during this round."""
         self.accumulated_edges += max(0, int(delta_edges))
         if crash:
             self.found_crash = 1
+        if new_bug:
+            self.found_new_bug = 1
         self.exec_count += 1
 
-    def compute_total_reward(self) -> float:
-        """Compute the total scalar reward for the completed seed round.
+    def has_qualifying_fault(self) -> bool:
+        """True if this round triggered a fault eligible under the active reward mode (ENV-3)."""
+        if self.found_crash:
+            return True
+        if self.reward_mode == "generalized_fault" and self.found_new_bug:
+            return True
+        return False
 
-        Implements Base Paper Eq. 1 applied at the seed round level:
-            R_round = delta_edges + 10.0 * I_crash + 1.0 * I_novel
-        Uses compute_dl_reward for centralized consistency with reward.py.
-        """
+    def compute_total_reward(self) -> float:
+        """Compute the total scalar reward for the completed seed round (Eq. 1 + ENV-3)."""
         return compute_dl_reward(
             prev_total_edges=0,
             curr_total_edges=self.accumulated_edges,
             prev_crashes=0,
             curr_crashes=self.found_crash,
             total_execs=self.exec_count,
+            found_new_bug=self.found_new_bug,
+            reward_mode=self.reward_mode,
         )
 
 
 class BackgroundDQNWorker:
-    """Asynchronous background worker that runs DQN training steps."""
+    """Asynchronous background worker paced by DLConfig.TRAIN_INTERVAL new transitions."""
 
     def __init__(self, trainer: DQNTrainer, on_sync_callback: Optional[Any] = None) -> None:
         self.trainer = trainer
         self.on_sync_callback = on_sync_callback
         self.running = True
         self._last_model_version = trainer.model_version
+        self._last_trained_pushed = 0
         self.thread = threading.Thread(target=self._worker_loop, daemon=True)
         self.thread.start()
 
     def _worker_loop(self) -> None:
+        interval = max(1, int(getattr(self.trainer.config, "TRAIN_INTERVAL", 4)))
+        min_buf = int(getattr(self.trainer.config, "MIN_BUFFER_SIZE", 128))
         while self.running:
             try:
-                metrics = self.trainer.train_step()
-                if metrics:
-                    if self.trainer.model_version > self._last_model_version:
-                        self._last_model_version = self.trainer.model_version
-                        if self.on_sync_callback:
-                            self.on_sync_callback()
-                    time.sleep(0.001)
-                else:
-                    time.sleep(0.02)
+                pushed = self.trainer.buffer.total_pushed
+                if (
+                    len(self.trainer.buffer) >= min_buf
+                    and (pushed - self._last_trained_pushed) >= interval
+                ):
+                    metrics = self.trainer.train_step()
+                    self._last_trained_pushed += interval
+                    if metrics:
+                        if self.trainer.model_version > self._last_model_version:
+                            self._last_model_version = self.trainer.model_version
+                            if self.on_sync_callback:
+                                self.on_sync_callback()
+                        time.sleep(0.001)
+                        continue
+                time.sleep(0.02)
             except Exception as e:
                 logger.error("Error during background DQN update: %s", e)
                 time.sleep(0.05)
@@ -263,10 +287,10 @@ class DLDaemon:
             return
 
         total_reward = round_obj.compute_total_reward()
-        # DL-10 & Alg 1 Lines 6-8: Replay buffer curation
-        # Only store transitions with positive reward or a crash discovery.
-        # DL-13: Ensure trace length > 0.
-        if (total_reward > 0.0 or round_obj.found_crash) and round_obj.length > 0:
+        # DL-10 & ENV-3 Step 9: Replay buffer curation
+        # Store when positive reward or qualifying fault occurred; in 'crash_only'
+        # mode, non-crashing bug activations remain evaluation-only events.
+        if (total_reward > 0.0 or round_obj.has_qualifying_fault()) and round_obj.length > 0:
             transition = Transition(
                 seed_id=round_obj.seed_id,
                 trace_tokens=round_obj.tokens,
@@ -381,13 +405,19 @@ class DLDaemon:
                             if self.active_round.seed_id != seed_id:
                                 # Save as prev_round in case deferred tail reward arrives for it (REW-4 / DL-8)
                                 self.prev_round = self.active_round
-                                self.active_round = ActiveSeedRound(seed_id, tokens, trace_len)
+                                self.active_round = ActiveSeedRound(
+                                    seed_id, tokens, trace_len, reward_mode=self.config.REWARD_MODE
+                                )
                             else:
                                 if self.active_round.exec_count > 0:
                                     self._flush_round_unlocked(self.active_round)
-                                self.active_round = ActiveSeedRound(seed_id, tokens, trace_len)
+                                self.active_round = ActiveSeedRound(
+                                    seed_id, tokens, trace_len, reward_mode=self.config.REWARD_MODE
+                                )
                         else:
-                            self.active_round = ActiveSeedRound(seed_id, tokens, trace_len)
+                            self.active_round = ActiveSeedRound(
+                                seed_id, tokens, trace_len, reward_mode=self.config.REWARD_MODE
+                            )
 
                     # Inference scoring
                     q_val = self.score_trace(seed_id, edges)
@@ -403,19 +433,20 @@ class DLDaemon:
                     seed_id = rew_msg["seed_id"]
                     delta_edges = rew_msg["delta_edges"]
                     found_crash = rew_msg["found_crash"]
+                    found_new_bug = rew_msg.get("found_new_bug", 0)
                     total_execs = rew_msg["total_execs"]
 
-                    # Accumulate reward feedback into active seed round (DL-7 Option C)
+                    # Accumulate reward feedback into active seed round (DL-7 Option C & ENV-3)
                     with self.active_round_lock:
                         if self.active_round is not None and self.active_round.seed_id == seed_id:
                             # If prev_round was still lingering, flush it now
                             if self.prev_round is not None:
                                 self._flush_round_unlocked(self.prev_round)
                                 self.prev_round = None
-                            self.active_round.add_feedback(delta_edges, found_crash)
+                            self.active_round.add_feedback(delta_edges, found_crash, found_new_bug)
                         elif self.prev_round is not None and self.prev_round.seed_id == seed_id:
                             # Tail execution feedback belonging to prev_round (REW-4 / DL-8)
-                            self.prev_round.add_feedback(delta_edges, found_crash)
+                            self.prev_round.add_feedback(delta_edges, found_crash, found_new_bug)
                             self._flush_round_unlocked(self.prev_round)
                             self.prev_round = None
                         else:
@@ -432,8 +463,10 @@ class DLDaemon:
 
                             if trace_info is not None:
                                 tok, l = trace_info
-                                self.active_round = ActiveSeedRound(seed_id, tok, l)
-                                self.active_round.add_feedback(delta_edges, found_crash)
+                                self.active_round = ActiveSeedRound(
+                                    seed_id, tok, l, reward_mode=self.config.REWARD_MODE
+                                )
+                                self.active_round.add_feedback(delta_edges, found_crash, found_new_bug)
                 else:
                     logger.warning("Unknown message type: 0x%02x (%d bytes)", msg_type, len(data))
 
@@ -478,6 +511,13 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="DL Seed Prioritization Daemon for AFL++")
     parser.add_argument("--sock", default=DL_SOCKET_PATH, help="UNIX domain socket path")
     parser.add_argument("--checkpoint", type=str, default="", help="Path to checkpoint file")
+    parser.add_argument(
+        "--reward-mode",
+        type=str,
+        choices=["crash_only", "generalized_fault"],
+        default="crash_only",
+        help="Fault reward mode ('crash_only' or 'generalized_fault'; ENV-3)",
+    )
     parser.add_argument("--no-train", action="store_true", help="Disable online training (inference only)")
     parser.add_argument("-v", "--verbose", action="store_true", help="Enable verbose debug logging")
     args = parser.parse_args()
@@ -490,7 +530,9 @@ def main() -> None:
         stream=sys.stderr,
     )
 
+    cfg = DLConfig(REWARD_MODE=args.reward_mode)
     daemon = DLDaemon(
+        config=cfg,
         socket_path=args.sock,
         enable_training=(not args.no_train),
         checkpoint_path=args.checkpoint,

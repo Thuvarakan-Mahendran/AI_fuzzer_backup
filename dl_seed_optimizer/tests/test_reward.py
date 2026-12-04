@@ -208,3 +208,43 @@ class TestComputeDLRewardFromSnapshot:
         curr = {"total_edges": 5, "crashes": 0}
         r = compute_dl_reward_from_snapshot(prev, curr, total_execs=1)
         assert r > 0.0
+
+
+class TestENV3GeneralizedFaultReward:
+    """Tests for ENV-3 crash_only vs generalized_fault reward modes."""
+
+    def test_crash_only_ignores_non_crashing_new_bug(self):
+        r = compute_dl_reward(
+            prev_total_edges=100,
+            curr_total_edges=100,
+            prev_crashes=0,
+            curr_crashes=0,
+            total_execs=50,
+            found_new_bug=1,
+            reward_mode="crash_only",
+        )
+        assert r == pytest.approx(0.0, abs=1e-9)
+
+    def test_generalized_fault_rewards_new_bug_once(self):
+        r_bug_only = compute_dl_reward(
+            prev_total_edges=100,
+            curr_total_edges=100,
+            prev_crashes=0,
+            curr_crashes=0,
+            total_execs=50,
+            found_new_bug=1,
+            reward_mode="generalized_fault",
+        )
+        assert r_bug_only == pytest.approx(LAMBDA_CRASH, rel=1e-6)
+
+        # Simultaneous crash + new_bug caps at one LAMBDA_CRASH (+10.0)
+        r_both = compute_dl_reward(
+            prev_total_edges=100,
+            curr_total_edges=100,
+            prev_crashes=0,
+            curr_crashes=1,
+            total_execs=50,
+            found_new_bug=1,
+            reward_mode="generalized_fault",
+        )
+        assert r_both == pytest.approx(LAMBDA_CRASH, rel=1e-6)

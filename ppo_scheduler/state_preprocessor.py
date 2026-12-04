@@ -29,18 +29,19 @@ import torch
 from ppo_scheduler.config import PPOConfig
 
 # ---------------------------------------------------------------------------
-# Slice layout (§4)
+# Slice layout (Schema v3 / ENV-2: 198-D = 128 cov + 3*18 op blocks + 16 telem)
 # ---------------------------------------------------------------------------
 
 COVERAGE_SLICE = slice(0, 128)      # 128 binary bits
-USAGE_SLICE    = slice(128, 144)    # 16-D operator usage   (§7)
-SUCCESS_SLICE  = slice(144, 160)    # 16-D operator success (§8)
-LAST_OP_SLICE  = slice(160, 176)    # 16-D last-op one-hot  (§9)
-TELEM_SLICE    = slice(176, 192)    # 16-D campaign telem.  (§10)
+USAGE_SLICE    = slice(128, 146)    # 18-D operator usage
+SUCCESS_SLICE  = slice(146, 164)    # 18-D operator success
+LAST_OP_SLICE  = slice(164, 182)    # 18-D last-op one-hot
+TELEM_SLICE    = slice(182, 198)    # 16-D campaign telemetry
 
-NUM_OPERATOR_SLOTS = 16
+NUM_OPERATOR_SLOTS = 18
 NUM_COVERAGE_BINS  = 128
 NUM_TELEM_DIMS     = 16
+STATE_DIM          = 198
 
 
 # ---------------------------------------------------------------------------
@@ -213,30 +214,19 @@ class RunningNormalizer:
 # State validator (§11.1)
 # ---------------------------------------------------------------------------
 
-def validate_state(state: np.ndarray, action_dim: int = 16) -> None:
-    """Strict validation of a 192-D state vector.
-
-    Raises ValueError or TypeError with clear messages on violation.
-
-    Checks:
-    1. dtype-compatible array;
-    2. shape is exactly (192,);
-    3. all values are finite;
-    4. coverage section is binary ({0, 1});
-    5. last-operator section is all-zero or valid one-hot;
-    6. operator history dimensions are finite;
-    7. telemetry dimensions are finite.
+def validate_state(state: np.ndarray, action_dim: int = NUM_OPERATOR_SLOTS) -> None:
+    """Strict validation of a 198-D Schema v3 state vector.
 
     Args:
-        state: numpy array of shape (192,).
-        action_dim: Number of active mutation operators (≤ 16).
+        state: numpy array of shape (198,).
+        action_dim: Number of active mutation operators (<= 18).
     """
     if not isinstance(state, np.ndarray):
         raise TypeError(f"State must be np.ndarray, got {type(state)}")
 
-    if state.shape != (192,):
+    if state.shape != (STATE_DIM,):
         raise ValueError(
-            f"State shape must be (192,), got {state.shape}"
+            f"State shape must be ({STATE_DIM},), got {state.shape}"
         )
 
     if not np.all(np.isfinite(state)):
@@ -262,7 +252,7 @@ def validate_state(state: np.ndarray, action_dim: int = 16) -> None:
             (len(ones) == 1 and ones[0] < action_dim and
              np.sum(last_op) == 1.0)):
         raise ValueError(
-            f"Last-operator section (state[160:176]) must be all-zero or "
+            f"Last-operator section (state[164:182]) must be all-zero or "
             f"a valid one-hot within [0:{action_dim}). Got: {last_op.tolist()}"
         )
 
@@ -317,8 +307,8 @@ class StatePreprocessor:
         config: PPOConfig instance.
     """
 
-    CONTINUOUS_SLICE = slice(128, 192)  # 64-D continuous block
-    CONTINUOUS_DIM   = 64
+    CONTINUOUS_SLICE = slice(128, 198)  # 70-D continuous block (Schema v3)
+    CONTINUOUS_DIM   = 70
 
     def __init__(self, config: PPOConfig) -> None:
         self._config = config

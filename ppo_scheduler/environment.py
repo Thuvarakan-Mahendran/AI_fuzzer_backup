@@ -32,8 +32,14 @@ import numpy as np
 
 from ppo_scheduler.config import PPOConfig
 from ppo_scheduler.state_preprocessor import (
-    CoverageTracker,
+    COVERAGE_SLICE,
+    LAST_OP_SLICE,
     NUM_OPERATOR_SLOTS,
+    STATE_DIM,
+    SUCCESS_SLICE,
+    TELEM_SLICE,
+    USAGE_SLICE,
+    CoverageTracker,
 )
 
 # ---------------------------------------------------------------------------
@@ -65,11 +71,11 @@ TELEM_RESERVED              = 15
 # have elevated crash probability to allow tests to verify crash bonuses.
 # ---------------------------------------------------------------------------
 _COVERAGE_PROB  = [0.8, 0.5, 0.6, 0.7, 0.3, 0.9, 0.4, 0.6,
-                   0.2, 0.5, 0.7, 0.4, 0.8, 0.3, 0.6, 0.5]
+                   0.2, 0.5, 0.7, 0.4, 0.8, 0.3, 0.6, 0.5, 0.65, 0.55]
 _CRASH_PROB     = [0.02, 0.01, 0.01, 0.05, 0.01, 0.01, 0.01, 0.04,
-                   0.01, 0.02, 0.01, 0.01, 0.02, 0.01, 0.01, 0.01]
+                   0.01, 0.02, 0.01, 0.01, 0.02, 0.01, 0.015, 0.015, 0.02, 0.025]
 _NOVELTY_PROB   = [0.3,  0.2,  0.25, 0.15, 0.1,  0.35, 0.2,  0.25,
-                   0.1,  0.2,  0.3,  0.15, 0.3,  0.1,  0.2,  0.2]
+                   0.1,  0.2,  0.3,  0.15, 0.3,  0.1,  0.22, 0.18, 0.25, 0.28]
 
 
 class MockMutationEnvironment:
@@ -240,25 +246,25 @@ class MockMutationEnvironment:
     # ------------------------------------------------------------------
 
     def _build_state(self) -> np.ndarray:
-        """Construct the full 192-D state vector."""
-        state = np.zeros(192, dtype=np.float32)
+        """Construct the full 198-D Schema v3 state vector."""
+        state = np.zeros(STATE_DIM, dtype=np.float32)
 
-        # [0:128] binary coverage (§5)
-        state[0:128] = self._cov_tracker.get_coverage_bits()
+        # [0:128] binary coverage
+        state[COVERAGE_SLICE] = self._cov_tracker.get_coverage_bits()
 
-        # [128:144] operator usage, L1-normalized (§7)
+        # [128:146] operator usage, L1-normalized
         usage_norm = self._usage / (self._usage.sum() + self.L1_EPS)
-        state[128:144] = usage_norm
+        state[USAGE_SLICE] = usage_norm
 
-        # [144:160] operator success EMA (§8)
-        state[144:160] = self._success
+        # [146:164] operator success EMA
+        state[SUCCESS_SLICE] = self._success
 
-        # [160:176] last-op one-hot (§9)
+        # [164:182] last-op one-hot
         if self._last_op >= 0:
-            state[160 + self._last_op] = 1.0
+            state[LAST_OP_SLICE.start + self._last_op] = 1.0
 
-        # [176:192] campaign telemetry (§10)
-        state[176:192] = self._build_telemetry()
+        # [182:198] campaign telemetry
+        state[TELEM_SLICE] = self._build_telemetry()
 
         return state
 

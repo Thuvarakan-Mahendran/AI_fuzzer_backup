@@ -26,38 +26,58 @@ BUILD_RISCV    := build/riscv
 MODBUS_SRCS    := targets/modbus/modbus_rtu.c targets/modbus/modbus_server.c targets/modbus/harness_modbus.c
 UART_SRCS      := targets/uart/uart_async_rx.c targets/uart/harness_uart.c
 
+MODBUS_HDRS    := targets/modbus/include/zephyr_compat.h
+UART_HDRS      := targets/uart/include/zephyr_compat.h
+
 MODBUS_INC     := -Itargets/modbus/include
 UART_INC       := -Itargets/uart/include
 
 # -----------------------------------------------------------------------------
-# Tier A: Native compilation (Rule 1)
+# Tier A: Native compilation (Rule 1 & ENV-8 Sanitized vs Unsanitized)
 #
 #   Compiler : afl-clang-fast  (AFL++ coverage-tracking instrumentation)
-#   Sanitizer: AddressSanitizer (-fsanitize=address) to catch memory errors
+#   Sanitizer: AddressSanitizer (-fsanitize=address) on *_native, disabled on
+#              *_native_noasan for matched cross-architecture comparisons.
 #   Opt level: -O2
 # -----------------------------------------------------------------------------
 
 AFL_WRAPPER := afl-clang-fast
 REAL_CLANG  := /usr/lib/llvm-14/bin/clang
-NATIVE_CFLAGS  := -O2 -fsanitize=address -g -Wall -Wextra \
-                  -Wno-unused-parameter -Wno-unused-function
+NATIVE_CFLAGS        := -O2 -fsanitize=address -g -Wall -Wextra \
+                        -Wno-unused-parameter -Wno-unused-function
+NATIVE_NOASAN_CFLAGS := -O2 -g -Wall -Wextra \
+                        -Wno-unused-parameter -Wno-unused-function
 
-MODBUS_NATIVE  := $(BUILD_NATIVE)/fuzzer_modbus_native
-UART_NATIVE    := $(BUILD_NATIVE)/fuzzer_uart_native
+MODBUS_NATIVE        := $(BUILD_NATIVE)/fuzzer_modbus_native
+UART_NATIVE          := $(BUILD_NATIVE)/fuzzer_uart_native
+MODBUS_NATIVE_NOASAN := $(BUILD_NATIVE)/fuzzer_modbus_native_noasan
+UART_NATIVE_NOASAN   := $(BUILD_NATIVE)/fuzzer_uart_native_noasan
 
-.PHONY: native native_modbus native_uart
+.PHONY: native native_modbus native_uart native_noasan native_modbus_noasan native_uart_noasan
 
-native: native_modbus native_uart
+native: native_modbus native_uart native_noasan
+
+native_noasan: native_modbus_noasan native_uart_noasan
 
 native_modbus: $(MODBUS_NATIVE)
-$(MODBUS_NATIVE): $(MODBUS_SRCS) | $(BUILD_NATIVE)
+$(MODBUS_NATIVE): $(MODBUS_SRCS) $(MODBUS_HDRS) | $(BUILD_NATIVE)
 	AFL_CC=$(REAL_CLANG) $(AFL_WRAPPER) --afl-llvm $(NATIVE_CFLAGS) $(MODBUS_INC) $(MODBUS_SRCS) -o $@
-	@echo "[Tier A] Built $@"
+	@echo "[Tier A / ASan] Built $@"
 
 native_uart: $(UART_NATIVE)
-$(UART_NATIVE): $(UART_SRCS) | $(BUILD_NATIVE)
+$(UART_NATIVE): $(UART_SRCS) $(UART_HDRS) | $(BUILD_NATIVE)
 	AFL_CC=$(REAL_CLANG) $(AFL_WRAPPER) --afl-llvm $(NATIVE_CFLAGS) $(UART_INC) $(UART_SRCS) -o $@
-	@echo "[Tier A] Built $@"
+	@echo "[Tier A / ASan] Built $@"
+
+native_modbus_noasan: $(MODBUS_NATIVE_NOASAN)
+$(MODBUS_NATIVE_NOASAN): $(MODBUS_SRCS) $(MODBUS_HDRS) | $(BUILD_NATIVE)
+	AFL_CC=$(REAL_CLANG) $(AFL_WRAPPER) --afl-llvm $(NATIVE_NOASAN_CFLAGS) $(MODBUS_INC) $(MODBUS_SRCS) -o $@
+	@echo "[Tier A / NoASan] Built $@"
+
+native_uart_noasan: $(UART_NATIVE_NOASAN)
+$(UART_NATIVE_NOASAN): $(UART_SRCS) $(UART_HDRS) | $(BUILD_NATIVE)
+	AFL_CC=$(REAL_CLANG) $(AFL_WRAPPER) --afl-llvm $(NATIVE_NOASAN_CFLAGS) $(UART_INC) $(UART_SRCS) -o $@
+	@echo "[Tier A / NoASan] Built $@"
 
 # -----------------------------------------------------------------------------
 # Tier B: Cross-architecture compilation (Rule 2)
@@ -84,24 +104,24 @@ UART_RISCV     := $(BUILD_RISCV)/fuzzer_uart_riscv
 arm: arm_modbus arm_uart
 
 arm_modbus: $(MODBUS_ARM)
-$(MODBUS_ARM): $(MODBUS_SRCS) | $(BUILD_ARM)
+$(MODBUS_ARM): $(MODBUS_SRCS) $(MODBUS_HDRS) | $(BUILD_ARM)
 	$(ARM_CC) $(CROSS_CFLAGS) $(MODBUS_INC) $(MODBUS_SRCS) -o $@
 	@echo "[Tier B / ARM] Built $@"
 
 arm_uart: $(UART_ARM)
-$(UART_ARM): $(UART_SRCS) | $(BUILD_ARM)
+$(UART_ARM): $(UART_SRCS) $(UART_HDRS) | $(BUILD_ARM)
 	$(ARM_CC) $(CROSS_CFLAGS) $(UART_INC) $(UART_SRCS) -o $@
 	@echo "[Tier B / ARM] Built $@"
 
 riscv: riscv_modbus riscv_uart
 
 riscv_modbus: $(MODBUS_RISCV)
-$(MODBUS_RISCV): $(MODBUS_SRCS) | $(BUILD_RISCV)
+$(MODBUS_RISCV): $(MODBUS_SRCS) $(MODBUS_HDRS) | $(BUILD_RISCV)
 	$(RISCV_CC) $(CROSS_CFLAGS) $(MODBUS_INC) $(MODBUS_SRCS) -o $@
 	@echo "[Tier B / RISC-V] Built $@"
 
 riscv_uart: $(UART_RISCV)
-$(UART_RISCV): $(UART_SRCS) | $(BUILD_RISCV)
+$(UART_RISCV): $(UART_SRCS) $(UART_HDRS) | $(BUILD_RISCV)
 	$(RISCV_CC) $(CROSS_CFLAGS) $(UART_INC) $(UART_SRCS) -o $@
 	@echo "[Tier B / RISC-V] Built $@"
 
@@ -201,6 +221,8 @@ LAVA_REAL_CC := /usr/lib/llvm-14/bin/clang
 LAVA_REAL_CXX := /usr/lib/llvm-14/bin/clang++
 LAVA_CFLAGS := -g -O2 -DSLOW_BUT_NO_HACKS=1 \
                -include $(CURDIR)/targets/lava_m/lava_compat.h
+LAVA_WHO_CFLAGS := -g -O0 -DSLOW_BUT_NO_HACKS=1 \
+                   -include $(CURDIR)/targets/lava_m/lava_compat.h
 
 FUZZER_BASE64 := $(BUILD_NATIVE)/fuzzer_base64
 FUZZER_MD5SUM := $(BUILD_NATIVE)/fuzzer_md5sum
@@ -219,20 +241,26 @@ CORPUS_WHO    := corpus/lava_who
 lava: lava_base64 lava_md5sum lava_uniq lava_who
 	@echo "[LAVA-M] All four targets staged under $(BUILD_NATIVE)."
 
+LAVA_SHARED_DEPS := targets/lava_m/lava_compat.h \
+                    targets/lava_m/lava_bug_hook.h \
+                    ipc_bridge/common/lava_bug_shm.h
+
 # ---- base64 -----------------------------------------------------------------
 lava_base64: $(FUZZER_BASE64)
 
-$(FUZZER_BASE64): | $(BUILD_NATIVE) $(CORPUS_BASE64)
-	@echo "[LAVA-M] Configuring base64 ..."
-	cd $(LAVA_BASE)/base64/coreutils-8.24-lava-safe && \
-	  FORCE_UNSAFE_CONFIGURE=1 \
-	  CC='env AFL_CC=$(LAVA_REAL_CC) $(LAVA_WRAPPER) --afl-llvm' \
-	  CXX='env AFL_CC=$(LAVA_REAL_CXX) $(LAVA_WRAPPER) --afl-llvm' \
-	  CFLAGS='$(LAVA_CFLAGS)' \
-	  ./configure --prefix="$$(pwd)/install" --disable-nls --disable-man
+$(FUZZER_BASE64): $(LAVA_BASE)/base64/coreutils-8.24-lava-safe/src/base64.c $(LAVA_SHARED_DEPS) | $(BUILD_NATIVE) $(CORPUS_BASE64)
+	@if ! grep -q "afl-clang-fast" $(LAVA_BASE)/base64/coreutils-8.24-lava-safe/Makefile 2>/dev/null; then \
+	  echo "[LAVA-M] Configuring base64 ..."; \
+	  cd $(LAVA_BASE)/base64/coreutils-8.24-lava-safe && \
+	    FORCE_UNSAFE_CONFIGURE=1 \
+	    CC='env AFL_CC=$(LAVA_REAL_CC) $(LAVA_WRAPPER) --afl-llvm' \
+	    CXX='env AFL_CC=$(LAVA_REAL_CXX) $(LAVA_WRAPPER) --afl-llvm' \
+	    CFLAGS='$(LAVA_CFLAGS)' \
+	    ./configure --prefix="$$(pwd)/install" --disable-nls --disable-man; \
+	fi
 	@echo "[LAVA-M] Building base64 ..."
 	$(MAKE) -C $(LAVA_BASE)/base64/coreutils-8.24-lava-safe -j$(LAVA_JOBS) \
-	  HELP2MAN=true \
+	  AUTOMAKE=true ACLOCAL=true MAKEINFO=true HELP2MAN=true \
 	  man1_MANS= \
 	  EXTRA_MANS=
 	@test -f $(LAVA_BASE)/base64/coreutils-8.24-lava-safe/src/base64 || \
@@ -243,17 +271,19 @@ $(FUZZER_BASE64): | $(BUILD_NATIVE) $(CORPUS_BASE64)
 # ---- md5sum -----------------------------------------------------------------
 lava_md5sum: $(FUZZER_MD5SUM)
 
-$(FUZZER_MD5SUM): | $(BUILD_NATIVE) $(CORPUS_MD5SUM)
-	@echo "[LAVA-M] Configuring md5sum ..."
-	cd $(LAVA_BASE)/md5sum/coreutils-8.24-lava-safe && \
-	  FORCE_UNSAFE_CONFIGURE=1 \
-          CC='env AFL_CC=$(LAVA_REAL_CC) $(LAVA_WRAPPER) --afl-llvm' \
-          CXX='env AFL_CC=$(LAVA_REAL_CXX) $(LAVA_WRAPPER) --afl-llvm' \
-          CFLAGS='$(LAVA_CFLAGS)' \
-          ./configure --prefix="$$(pwd)/install" --disable-nls --disable-man
+$(FUZZER_MD5SUM): $(LAVA_BASE)/md5sum/coreutils-8.24-lava-safe/src/md5sum.c $(LAVA_SHARED_DEPS) | $(BUILD_NATIVE) $(CORPUS_MD5SUM)
+	@if ! grep -q "afl-clang-fast" $(LAVA_BASE)/md5sum/coreutils-8.24-lava-safe/Makefile 2>/dev/null; then \
+	  echo "[LAVA-M] Configuring md5sum ..."; \
+	  cd $(LAVA_BASE)/md5sum/coreutils-8.24-lava-safe && \
+	    FORCE_UNSAFE_CONFIGURE=1 \
+	    CC='env AFL_CC=$(LAVA_REAL_CC) $(LAVA_WRAPPER) --afl-llvm' \
+	    CXX='env AFL_CC=$(LAVA_REAL_CXX) $(LAVA_WRAPPER) --afl-llvm' \
+	    CFLAGS='$(LAVA_CFLAGS)' \
+	    ./configure --prefix="$$(pwd)/install" --disable-nls --disable-man; \
+	fi
 	@echo "[LAVA-M] Building md5sum ..."
 	$(MAKE) -C $(LAVA_BASE)/md5sum/coreutils-8.24-lava-safe -j$(LAVA_JOBS) \
-          HELP2MAN=true \
+          AUTOMAKE=true ACLOCAL=true MAKEINFO=true HELP2MAN=true \
           man1_MANS= \
           EXTRA_MANS=
 	@test -f $(LAVA_BASE)/md5sum/coreutils-8.24-lava-safe/src/md5sum || \
@@ -264,17 +294,19 @@ $(FUZZER_MD5SUM): | $(BUILD_NATIVE) $(CORPUS_MD5SUM)
 # ---- uniq -------------------------------------------------------------------
 lava_uniq: $(FUZZER_UNIQ)
 
-$(FUZZER_UNIQ): | $(BUILD_NATIVE) $(CORPUS_UNIQ)
-	@echo "[LAVA-M] Configuring uniq ..."
-	cd $(LAVA_BASE)/uniq/coreutils-8.24-lava-safe && \
-	  FORCE_UNSAFE_CONFIGURE=1 \
-          CC='env AFL_CC=$(LAVA_REAL_CC) $(LAVA_WRAPPER) --afl-llvm' \
-          CXX='env AFL_CC=$(LAVA_REAL_CXX) $(LAVA_WRAPPER) --afl-llvm' \
-          CFLAGS='$(LAVA_CFLAGS)' \
-          ./configure --prefix="$$(pwd)/install" --disable-nls --disable-man
+$(FUZZER_UNIQ): $(LAVA_BASE)/uniq/coreutils-8.24-lava-safe/src/uniq.c $(LAVA_SHARED_DEPS) | $(BUILD_NATIVE) $(CORPUS_UNIQ)
+	@if ! grep -q "afl-clang-fast" $(LAVA_BASE)/uniq/coreutils-8.24-lava-safe/Makefile 2>/dev/null; then \
+	  echo "[LAVA-M] Configuring uniq ..."; \
+	  cd $(LAVA_BASE)/uniq/coreutils-8.24-lava-safe && \
+	    FORCE_UNSAFE_CONFIGURE=1 \
+	    CC='env AFL_CC=$(LAVA_REAL_CC) $(LAVA_WRAPPER) --afl-llvm' \
+	    CXX='env AFL_CC=$(LAVA_REAL_CXX) $(LAVA_WRAPPER) --afl-llvm' \
+	    CFLAGS='$(LAVA_CFLAGS)' \
+	    ./configure --prefix="$$(pwd)/install" --disable-nls --disable-man; \
+	fi
 	@echo "[LAVA-M] Building uniq ..."
 	$(MAKE) -C $(LAVA_BASE)/uniq/coreutils-8.24-lava-safe -j$(LAVA_JOBS) \
-          HELP2MAN=true \
+          AUTOMAKE=true ACLOCAL=true MAKEINFO=true HELP2MAN=true \
           man1_MANS= \
           EXTRA_MANS=
 	@test -f $(LAVA_BASE)/uniq/coreutils-8.24-lava-safe/src/uniq || \
@@ -285,19 +317,23 @@ $(FUZZER_UNIQ): | $(BUILD_NATIVE) $(CORPUS_UNIQ)
 # ---- who --------------------------------------------------------------------
 lava_who: $(FUZZER_WHO)
 
-$(FUZZER_WHO): | $(BUILD_NATIVE) $(CORPUS_WHO)
-	@echo "[LAVA-M] Configuring who ..."
-	cd $(LAVA_BASE)/who/coreutils-8.24-lava-safe && \
-	  FORCE_UNSAFE_CONFIGURE=1 \
-          CC='env AFL_CC=$(LAVA_REAL_CC) $(LAVA_WRAPPER) --afl-llvm' \
-          CXX='env AFL_CC=$(LAVA_REAL_CXX) $(LAVA_WRAPPER) --afl-llvm' \
-          CFLAGS='$(LAVA_CFLAGS)' \
-          ./configure --prefix="$$(pwd)/install" --disable-nls --disable-man
+$(FUZZER_WHO): $(LAVA_BASE)/who/coreutils-8.24-lava-safe/src/who.c $(LAVA_SHARED_DEPS) | $(BUILD_NATIVE) $(CORPUS_WHO)
+	@if ! grep -q "afl-clang-fast" $(LAVA_BASE)/who/coreutils-8.24-lava-safe/Makefile 2>/dev/null; then \
+	  echo "[LAVA-M] Configuring who ..."; \
+	  cd $(LAVA_BASE)/who/coreutils-8.24-lava-safe && \
+	    FORCE_UNSAFE_CONFIGURE=1 \
+	    CC='env AFL_CC=$(LAVA_REAL_CC) $(LAVA_WRAPPER) --afl-llvm' \
+	    CXX='env AFL_CC=$(LAVA_REAL_CXX) $(LAVA_WRAPPER) --afl-llvm' \
+	    CFLAGS='$(LAVA_CFLAGS)' \
+	    ./configure --prefix="$$(pwd)/install" --disable-nls --disable-man; \
+	fi
 	@echo "[LAVA-M] Building who ..."
 	$(MAKE) -C $(LAVA_BASE)/who/coreutils-8.24-lava-safe -j$(LAVA_JOBS) \
-          HELP2MAN=true \
+          AUTOMAKE=true ACLOCAL=true MAKEINFO=true HELP2MAN=true \
+          CFLAGS='$(LAVA_WHO_CFLAGS)' \
           man1_MANS= \
-          EXTRA_MANS=
+          EXTRA_MANS= \
+          lib/libcoreutils.a src/who
 	@test -f $(LAVA_BASE)/who/coreutils-8.24-lava-safe/src/who || \
 	  (echo "[LAVA-M] ERROR: src/who not found after build" && exit 1)
 	cp $(LAVA_BASE)/who/coreutils-8.24-lava-safe/src/who $@

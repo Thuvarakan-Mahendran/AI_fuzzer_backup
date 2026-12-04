@@ -310,3 +310,8 @@ void modbus_rtu_fuzz_inject(const uint8_t *data, size_t len)
      * caller-owned pointer is retained after this function returns.
      * The next call to modbus_rtu_fuzz_inject() will memset everything. */
 }
+
+const struct modbus_context *modbus_rtu_get_context(void)
+{
+    return &g_ctx;
+}

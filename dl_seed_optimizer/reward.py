@@ -38,37 +38,23 @@ def compute_dl_reward(
     curr_crashes: int,
     total_execs: int,
     use_time_decay: Optional[bool] = None,
+    found_new_bug: int = 0,
+    reward_mode: str = "crash_only",
 ) -> float:
     """Compute seed-level reward after one fuzzing round.
 
-    This is the DL module's per-seed reward, analogous to the per-execution
-    reward in aggregator.c's agg_compute_reward(). Same formula, same
-    coefficients, computed in Python.
-
-    Args:
-        prev_total_edges: Number of unique AFL++ bitmap edges set before
-                          fuzzing this seed.
-        curr_total_edges: Number of unique edges set after fuzzing.
-        prev_crashes:     Total crash count before fuzzing this seed.
-        curr_crashes:     Total crash count after fuzzing this seed.
-        total_execs:      Total campaign executions (monotonically increasing).
-        use_time_decay:   If True, applies logarithmic time-decay divisor
-                          1 / ln(e + total_execs). If False, uses raw delta_cov
-                          faithful to Paper Eq. 1. Defaults to USE_TIME_DECAY (False).
-
-    Returns:
-        Scalar reward R ∈ [0, +∞). Zero if no new coverage or crashes.
-
-    Examples:
-        >>> compute_dl_reward(100, 105, 0, 0, 500)   # 5 new edges, no crash (Paper Eq. 1)
-        5.0 + 0.0 + 1.0 = 6.0
-        >>> compute_dl_reward(100, 100, 0, 1, 500)   # crash found, no new edges
-        0.0 + 10.0 + 0.0 = 10.0
-        >>> compute_dl_reward(100, 100, 0, 0, 500)   # nothing new
-        0.0
+    When `reward_mode == 'crash_only'` (default, paper-aligned):
+        R = norm_cov + LAMBDA_CRASH * I_crash + LAMBDA_NOVELTY * I_novel
+    When `reward_mode == 'generalized_fault'` (ENV-3):
+        I_fault = 1.0 if (curr_crashes > prev_crashes or found_new_bug > 0) else 0.0
+        R = norm_cov + LAMBDA_CRASH * I_fault + LAMBDA_NOVELTY * I_novel
     """
     if total_execs < 0:
         raise ValueError(f"total_execs must be >= 0, got {total_execs}")
+    if reward_mode not in ("crash_only", "generalized_fault"):
+        raise ValueError(
+            f"reward_mode must be 'crash_only' or 'generalized_fault', got {reward_mode!r}"
+        )
 
     delta_cov = max(0, curr_total_edges - prev_total_edges)
 
@@ -79,10 +65,15 @@ def compute_dl_reward(
     else:
         norm_cov = float(delta_cov)
 
-    i_crash: float = 1.0 if curr_crashes > prev_crashes else 0.0
+    has_crash = curr_crashes > prev_crashes
+    has_bug = int(found_new_bug) > 0
+    if reward_mode == "generalized_fault":
+        i_fault: float = 1.0 if (has_crash or has_bug) else 0.0
+    else:
+        i_fault = 1.0 if has_crash else 0.0
     i_novel: float = 1.0 if delta_cov > 0 else 0.0
 
-    return norm_cov + LAMBDA_CRASH * i_crash + LAMBDA_NOVELTY * i_novel
+    return norm_cov + LAMBDA_CRASH * i_fault + LAMBDA_NOVELTY * i_novel
 
 
 def compute_dl_reward_from_snapshot(

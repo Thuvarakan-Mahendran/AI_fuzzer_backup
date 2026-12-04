@@ -9,14 +9,15 @@
 > - PPO Telemetry & Plotting: [`ppo_daemon.py`](file:///home/captainalan2/Research/ppo_scheduler/ppo_daemon.py), [`plot_metrics.py`](file:///home/captainalan2/Research/ppo_scheduler/plot_metrics.py)
 > - Target Implementations: [`base64.c`](file:///home/captainalan2/Research/adaptive-fuzzer/targets/lava_m/base64/coreutils-8.24-lava-safe/src/base64.c), [`md5sum.c`](file:///home/captainalan2/Research/adaptive-fuzzer/targets/lava_m/md5sum/coreutils-8.24-lava-safe/src/md5sum.c), [`uniq.c`](file:///home/captainalan2/Research/adaptive-fuzzer/targets/lava_m/uniq/coreutils-8.24-lava-safe/src/uniq.c), [`who.c`](file:///home/captainalan2/Research/adaptive-fuzzer/targets/lava_m/who/coreutils-8.24-lava-safe/src/who.c), [`harness_modbus.c`](file:///home/captainalan2/Research/adaptive-fuzzer/targets/modbus/harness_modbus.c), [`harness_uart.c`](file:///home/captainalan2/Research/adaptive-fuzzer/targets/uart/harness_uart.c)
 >
-> **Status Notice (Rev. 5 Alignment — Post-DL & Post-PPO Codebase Audit):** All reinforcement and deep learning defects across `REW*`, `DL*` (`DL-1`..`DL-14`), and `PPO*` (`PPO-1`..`PPO-12`, `DOC-1`) have now been **resolved and verified in the codebase** (`test_agg` **11/11** passing, IPC check **5000/5000** passing, PPO unit tests **62/62** passing, and DL seed optimizer suites passing).  
-> A fresh source-level audit of `ENV-1` through `ENV-10` confirms:
-> - **0 of 10 `ENV*` issues are completely closed**, because target instrumentation, operator bit-width, build staging, QEMU orchestration, and buffer sizing were outside the DL/PPO scope.
-> - **3 issues (`ENV-1`, `ENV-3`, `ENV-4`) were partially mitigated/resolved** by DL & PPO changes:
->   - `ENV-1`: The 100 ms IPC timeout & stream-shift bug is **resolved** (`PPO_IPC_TIMEOUT_MS = 10000` + `EAGAIN` disconnect safety), though per-execution synchronous Python IPC throughput overhead remains **Open**.
->   - `ENV-3`: End-to-end crash reward & telemetry plumbing across C, PPO (`MSG_MUT_REQ.found_crash`), and DL (`MSG_DL_REWARD.found_crash` + terminal `done=True`) is **resolved**, though unpatched LAVA-M `lava_get()` exit-0 behavior and missing bug-ID harvesting remain **Open**.
->   - `ENV-4`: **Figure 5 PPO loss convergence CSV logging & plotting (`plot_metrics.py`), 1,280-step operator outcome JSONL, and timestamped campaign directories are now RESOLVED**, while Figure 4/6 coverage, TTE, LAVA bug counting, and multi-trial statistical tooling remain **Open**.
-> - **7 issues (`ENV-2`, `ENV-5`, `ENV-6`, `ENV-7`, `ENV-8`, `ENV-9`, `ENV-10`) remain completely Open** and constitute the final blockers before full campaign benchmarking.
+> **Status Notice (Rev. 6 — ENV Implementation & Smoke Verification Complete):**
+> Following the `Consolidated_ENV_Solutions.md` roadmap and `envAnalysis.md` execution plan:
+> - **7 Active Environment Issues Resolved & Verified (`ENV-2`, `ENV-3`, `ENV-4`, `ENV-6`, `ENV-8`, `ENV-9`, `ENV-10`):**
+>   - **C Mutator & Aggregator:** `./adaptive-fuzzer/c_mutator/test_agg` **16/16 passing** (Schema v3: 18 operators, 198-D state / 70-D continuous history, SHM LAVA bug harvesting, `crash_only` vs. `generalized_fault` reward modes, dynamic `MUTATOR_MAX_SIZE_BYTES`, non-truncating skip).
+>   - **IPC Protocol (Schema v3):** `cd adaptive-fuzzer/ipc_bridge/tests && ./run_ipc_check.sh` **5000/5000 passing** (`308 B` `MSG_MUT_REQ`, `15 B` `MSG_DL_REWARD`, `6.28 us` mean RTT + Fault Resilience passed).
+>   - **Python PPO & DL Suites:** `pytest ppo_scheduler/tests dl_seed_optimizer/tests` **201/201 passing** (updated Schema v3 198-D/18-op validation, legacy 192-D/14-op rejection, `ENV-3` generalized fault reward & `TRAIN_INTERVAL` pacing).
+>   - **Staged Binaries & Instrumented AFL++ (`ENV-4`, `ENV-6`, `ENV-8`):** All 12 target binaries staged across `build/{native,arm,riscv}/` (8 native incl. `*_noasan` + 4 LAVA-M utilities, 2 ARM, 2 RISC-V) plus instrumented `AFLplusplus/afl-fuzz` (`total_mutated_execs`, `productive_mutated_execs`).
+>   - **End-to-End Smoke Campaigns (`ENV-2`, `ENV-3`, `ENV-4`, `ENV-8`, `ENV-9`, `ENV-10`):** Strict ENV-9 host gating verified (`STRICT_EXIT=1`); short smoke campaigns passed across `base64` (`adaptive` / `random` / `stock_afl`), `modbus` (`noasan`, 2 crashes found), `uart` (`asan`, 5 crashes found), and `who` (`generalized_fault`, 2858/6912 edges) with `evaluate_campaign.py` and `plot_evaluation.py`.
+> - **3 Issues Intentionally Deferred (`ENV-1`, `ENV-5`, `ENV-7`):** Kept deferred until after the planned 12-hour native diagnostic campaign cleanly isolates learning/fuzzing behavior before QEMU/native optimization.
 
 ---
 
@@ -54,20 +55,20 @@ flowchart TD
     INFRA_GAPS --> FAIL
 ```
 
-### Comprehensive `ENV*` Register (Post-DL & Post-PPO Codebase Audit)
+### Comprehensive `ENV*` Register (Rev. 6 — Post-ENV Implementation Status)
 
-| Issue ID | Severity | Status (Rev. 5 Audit) | Area | Current Codebase State | Impact on Main Research Goal |
+| Issue ID | Severity | Status (Rev. 6) | Area | Implemented State & Verified Artifacts | Notes / Remaining Scope |
 |---|---|---|---|---|---|
-| **ENV-1** | **High** 🧪 | **Partially Mitigated (Open)** | Execution / Throughput | 100 ms timeout hazard **fixed** (`PPO_IPC_TIMEOUT_MS=10000` + `EAGAIN` close); synchronous `283 B` IPC + sync 128-step PPO update still runs per exec | Eliminates timeout fallback/desync, but native fuzzing remains capped at ~600–1k execs/s vs. 4k–39k execs/s native AFL++ |
-| **ENV-2** | **High** | **Open** | Mutation Engine | `AFL_CUSTOM_MUTATOR_ONLY=1` with frozen 14 single-edit ops in [`operators.c`](file:///home/captainalan2/Research/adaptive-fuzzer/c_mutator/operators.c); no 32-bit ops, dictionary, cmplog, or `--baseline random` flag | Cannot solve LAVA-M 4-byte magic gates (`0x6c617564`) via single-byte edits; lacks automated random-policy control arm |
-| **ENV-3** | **High** 🧪 | **Partially Mitigated (Open)** | Target Instrumentation | C/PPO/DL crash plumbing **fixed** (`found_crash` in `MSG_MUT_REQ` & `MSG_DL_REWARD`); LAVA `lava_get()` still lacks `raise(SIGSEGV)` (`who.c` `#if 0`) & no replay harvester | Non-faulting LAVA triggers (e.g., `base64` bug 235) exit with status `0` (`saved_crashes` stays `0`, crash reward silent); Table II bug IDs uncounted |
-| **ENV-4** | **High** | **Partially Resolved (Open)** | Evaluation & Metrics | **Fig. 5 PPO CSV logging & [`plot_metrics.py`](file:///home/captainalan2/Research/ppo_scheduler/plot_metrics.py) + timestamped `OUT_DIR` implemented**; still no script for Fig. 4/6 coverage %, TTE, bug IDs, or $\ge 5$ trials | Fig. 5 & operator telemetry ready, but Table II/IV bug/TTE metrics and Fig. 4 coverage curves still lack automated evaluators |
-| **ENV-5** | **Medium** | **Open** | Campaign Runner | [`run_campaign.sh`](file:///home/captainalan2/Research/adaptive-fuzzer/scripts/run_campaign.sh#L45-L81) still hardcodes `build/native/fuzzer_*` and native `afl-fuzz` | Embedded ARM and RISC-V QEMU campaigns cannot be launched via the unified orchestrator |
-| **ENV-6** | **Medium** | **Open** | Build System | `build/native/` still has only `fuzzer_base64`, `fuzzer_modbus_native`, `fuzzer_uart_native`; `md5sum`, `uniq`, `who`, and `build/riscv/` remain missing | `run_campaign.sh` fails pre-flight binary checks on 3 of the 4 LAVA-M benchmarks and all RISC-V targets |
-| **ENV-7** | **Low** | **Open** | Toolchain / Arch | `afl-qemu-trace` binaries are QEMU `5.2.50` (vs. 7.2); `arm-linux-gnueabihf-gcc` & `riscv64-linux-gnu-gcc` static user-mode builds | Architectural approximation vs. paper's QEMU 7.2 / Cortex-M3 description; requires explicit documentation |
-| **ENV-8** | **Low** | **Open** | Oracle Asymmetry | [`Makefile`](file:///home/captainalan2/Research/adaptive-fuzzer/Makefile#L42-L75) enables `-fsanitize=address` on native `modbus`/`uart`, but omits ASAN and hard assertions on static ARM/RISC-V | Memory errors caught immediately on native `modbus`/`uart` silently pass on ARM/RISC-V QEMU |
-| **ENV-9** | **Low** | **Open** | AFL++ Configuration | `AFL_I_DONT_CARE_ABOUT_MISSING_CRASHES=1` and `AFL_SKIP_CPUFREQ=1` remain exported in [`run_campaign.sh`](file:///home/captainalan2/Research/adaptive-fuzzer/scripts/run_campaign.sh#L185-L187) and [`env.sh`](file:///home/captainalan2/Research/adaptive-fuzzer/scripts/env.sh#L41-L42) | Risks missed crash signals if kernel `core_pattern` pipes to `apport` and adds CPU scaling variance |
-| **ENV-10** | **High** 🧪 | **Open** | Mutator Buffer | `#define MUTATOR_MAX_SIZE 256` in [`mutator.h`](file:///home/captainalan2/Research/adaptive-fuzzer/c_mutator/mutator.h#L23) still clamps all inputs/outputs to 256 B in [`mutator.c`](file:///home/captainalan2/Research/adaptive-fuzzer/c_mutator/mutator.c#L311-L329) | Truncates canonical seeds for `who` (31,872 B), `uniq` (6,972 B), `md5sum` (915 B), `uart` (640 B), and >256 B `base64` inputs |
+| **ENV-1** | **High** | **Deferred** *(100 ms Timeout Fixed)* | Execution / Throughput | `PPO_IPC_TIMEOUT_MS=10000` & `EAGAIN` close active; per-exec synchronous Python IPC kept cleanly during 12h native diagnostic phase (`~634 exec/s` in 8s `base64` adaptive smoke) | Deferred C SHM inference until post-12h bottleneck profiling |
+| **ENV-2** | **High** | **Resolved (Verified)** | Mutation Engine | Expanded [`operators.c`](file:///home/captainalan2/Research/adaptive-fuzzer/c_mutator/operators.c) / [`operators.h`](file:///home/captainalan2/Research/adaptive-fuzzer/c_mutator/operators.h) from 14 -> **18 operators** (added 32-bit arith + 16/32-bit interesting); upgraded Schema v3 (`198-D`, `308 B` IPC); added `--mode random\|stock_afl\|adaptive` in [`run_campaign.sh`](file:///home/captainalan2/Research/adaptive-fuzzer/scripts/run_campaign.sh) | Legacy `192-D/14-op` checkpoints explicitly rejected |
+| **ENV-3** | **High** | **Resolved (Verified)** | Target Instrumentation | Added `MAP_SHARED` SHM channel ([`lava_bug_shm.h`](file:///home/captainalan2/Research/adaptive-fuzzer/ipc_bridge/common/lava_bug_shm.h), [`lava_bug_hook.h`](file:///home/captainalan2/Research/adaptive-fuzzer/targets/lava_m/lava_bug_hook.h)), enabled [`who.c`](file:///home/captainalan2/Research/adaptive-fuzzer/targets/lava_m/who/coreutils-8.24-lava-safe/src/who.c), added `--reward-mode crash_only\|generalized_fault`, witness + `bug_events.jsonl` logging, `TRAIN_INTERVAL=4`, and [`harvest_lava_bugs.py`](file:///home/captainalan2/Research/adaptive-fuzzer/scripts/harvest_lava_bugs.py) | Preserves authentic target exit semantics (no synthetic `SIGSEGV`) |
+| **ENV-4** | **High** | **Resolved (Verified)** | Evaluation & Metrics | Instrumented local [`AFLplusplus`](file:///home/captainalan2/Research/AFLplusplus/src/afl-fuzz-stats.c) (`total_mutated_execs`, `productive_mutated_execs`), added [`evaluate_campaign.py`](file:///home/captainalan2/Research/adaptive-fuzzer/scripts/evaluate_campaign.py) & [`plot_evaluation.py`](file:///home/captainalan2/Research/adaptive-fuzzer/scripts/plot_evaluation.py) with `manifest.json` | Single-run evaluator; 5-trial statistical harness intentionally excluded per plan |
+| **ENV-5** | **Medium** | **Deferred** | Campaign Runner | [`run_campaign.sh`](file:///home/captainalan2/Research/adaptive-fuzzer/scripts/run_campaign.sh) remains native x86_64 (`AFLplusplus/afl-fuzz`) for 12h diagnostic campaign | Multi-arch `-Q` QEMU orchestration deferred |
+| **ENV-6** | **Medium** | **Resolved (Verified)** | Build System | Fixed [`Makefile`](file:///home/captainalan2/Research/adaptive-fuzzer/Makefile) (`LAVA_WHO_CFLAGS=-g -O0`, header deps, noasan rules) and staged all 12 binaries across `build/{native,arm,riscv}/` | `fuzzer_{base64,md5sum,uniq,who}`, `*_native`, `*_native_noasan`, `*_arm`, `*_riscv` verified |
+| **ENV-7** | **Low** | **Deferred** | Toolchain / Arch | Static ARMv7-A / rv64 binaries staged under `build/{arm,riscv}/`; QEMU 5.2.50 vs 7.2 alignment deferred until QEMU campaigns | Documented architectural note |
+| **ENV-8** | **Low** | **Resolved (Verified)** | Oracle Asymmetry | Added `NDEBUG`-immune `abort()` assertions & shared harnesses in [`harness_modbus.c`](file:///home/captainalan2/Research/adaptive-fuzzer/targets/modbus/harness_modbus.c) / [`harness_uart.c`](file:///home/captainalan2/Research/adaptive-fuzzer/targets/uart/harness_uart.c), plus `*_native_noasan` builds & `--sanitizer asan\|none` | `modbus` `noasan` smoke found 2 crashes; `uart` `asan` found 5 crashes |
+| **ENV-9** | **Low** | **Resolved (Verified)** | AFL++ Configuration | Added [`setup_host.sh`](file:///home/captainalan2/Research/adaptive-fuzzer/scripts/setup_host.sh) (`--check`/`--apply`/`--restore`), removed unconditional bypasses from [`run_campaign.sh`](file:///home/captainalan2/Research/adaptive-fuzzer/scripts/run_campaign.sh) & [`env.sh`](file:///home/captainalan2/Research/adaptive-fuzzer/scripts/env.sh), gated behind opt-in `--dev-allow-host-bypasses` | Strict mode blocks misconfigured hosts (`STRICT_EXIT=1`) |
+| **ENV-10** | **High** | **Resolved (Verified)** | Mutator Buffer | Replaced hardcoded `256 B` clamp with dynamic `MUTATOR_MAX_SIZE_BYTES` (`1 MiB` default, `640` UART incl. `UART_FIFO_SIZE=640U`, `256` Modbus), non-truncating skip on oversize inputs, matching `afl-fuzz -G`, and corpus preflight checks | Canonical `who` (`31,872 B`), `uniq`, `md5sum`, and `uart` (`640 B`) intact |
 
 ---
 
@@ -474,26 +475,24 @@ flowchart TD
     P3 --> P4
 ```
 
-### Verification Checkpoints
-1. **Verified RL/DL Regression Baseline (Currently Passing):**
-   - C aggregator & `DOC-1`/`PPO-9` tests (**11/11 passing**): `./adaptive-fuzzer/c_mutator/test_agg`
-   - Binary IPC 283-byte round-trip & fault resilience (**5000/5000 passing**): `cd adaptive-fuzzer/ipc_bridge/tests && ./run_ipc_check.sh`
-   - Python PPO & DL test suites (**62/62 PPO** + DL suites passing): `pytest ppo_scheduler/tests dl_seed_optimizer/tests`
-2. **Verify Seed Intactness After Fixing `ENV-10`:**
-   ```bash
-   ./adaptive-fuzzer/build/native/fuzzer_who adaptive-fuzzer/corpus/lava_who/utmp.clean
-   # Must process all 83 utmp records (31,872 B) without 256-byte truncation.
-   ```
-3. **Verify Crash Oracle After Fixing `ENV-3`:**
-   ```bash
-   ./adaptive-fuzzer/build/native/fuzzer_base64 -d lava_corpus/LAVA-M/base64/inputs/utmp-fuzzed-235.b64
-   # Must terminate with SIGSEGV (rc=139) rather than clean exit (rc=0).
-   ```
-4. **Verify Build Completeness After Fixing `ENV-6`:**
-   ```bash
-   test -x adaptive-fuzzer/build/native/fuzzer_md5sum && \
-   test -x adaptive-fuzzer/build/native/fuzzer_uniq && \
-   test -x adaptive-fuzzer/build/native/fuzzer_who && \
-   test -x adaptive-fuzzer/build/riscv/fuzzer_modbus_riscv && \
-   test -x adaptive-fuzzer/build/riscv/fuzzer_uart_riscv && echo "ALL TARGETS STAGED"
-   ```
+### Verification Checkpoints (Rev. 6 Executed & Verified)
+1. **Unit & IPC Suites Passing:**
+   - C aggregator, 18-op Schema v3, SHM oracle & `MUTATOR_MAX_SIZE_BYTES` tests (**16/16 passing**): `./adaptive-fuzzer/c_mutator/test_agg`
+   - Binary IPC `308 B` Schema v3 round-trip & fault resilience (**5000/5000 passing**, `6.28 us` mean RTT): `cd adaptive-fuzzer/ipc_bridge/tests && ./run_ipc_check.sh`
+   - Python PPO & DL test suites (**201/201 passing**): `pytest -q ppo_scheduler/tests dl_seed_optimizer/tests`
+2. **Live LAVA-M SHM Bug Recording (`ENV-3`):**
+   - Verified `build/native/fuzzer_base64 -d lava_corpus/LAVA-M/base64/inputs/utmp-fuzzed-235.b64` with initialized `LAVA_BUG_SHM_PATH` records `count=1`, `total_events=4`, `bug_ids=[235]` while preserving `rc=0`.
+   - Verified `build/native/fuzzer_who lava_corpus/LAVA-M/who/inputs/utmp` completes cleanly (`rc=0`, `1725 B` stdout).
+3. **Host Hygiene & Strict Gate (`ENV-9`):**
+   - `./adaptive-fuzzer/scripts/setup_host.sh --json` cleanly diagnoses `core_pattern` and CPU governors (`exit 1` when unconfigured).
+   - `run_campaign.sh --target base64` refuses to run without host setup unless explicit `--dev-allow-host-bypasses` is supplied (`STRICT_EXIT=1`).
+4. **Build Completeness (`ENV-6`, `ENV-8`):**
+   - All 12 target binaries verified in `adaptive-fuzzer/build/{native,arm,riscv}/` (`8` native incl. `*_noasan` + 4 LAVA utilities, `2` ARM, `2` RISC-V) plus instrumented `/home/captainalan2/Research/AFLplusplus/afl-fuzz`.
+5. **End-to-End Smoke Campaigns & Evaluators (`ENV-2`, `ENV-3`, `ENV-4`, `ENV-8`, `ENV-10`):**
+   - Verified `base64` (`adaptive` 8s / `random` 6s / `stock_afl` 6s), `modbus` (`random`, `noasan` 5s: 2 crashes), `uart` (`random`, `asan` 5s: 5 crashes), and `who` (`random`, `generalized_fault` 5s: `2858/6912` edges), plus `evaluate_campaign.py --aggregate` and `plot_evaluation.py`.
+
+---
+
+## 6. Deferred Scope Reminder (Post-12h Campaign Queue)
+- **`ENV-1` (C SHM Actor Inference):** Revisit after 12h native campaign telemetry confirms exact throughput/learning trade-offs vs. Python IPC.
+- **`ENV-5` & `ENV-7` (QEMU `-Q` ARM/RISC-V Orchestration & Toolchain Profiles):** Enable once native baseline and adaptive 12h diagnostics validate model learning end-to-end.

@@ -33,12 +33,12 @@ def cfg():
 
 
 def make_valid_state(seed_offset: int = 0) -> np.ndarray:
-    s = np.zeros(192, dtype=np.float32)
+    s = np.zeros(198, dtype=np.float32)
     s[0:10] = 1.0
     s[128:130] = 0.05 + 0.01 * float(seed_offset % 5)
-    s[162] = 1.0
-    s[176:191] = 0.3
-    s[191] = 0.0
+    s[166] = 1.0
+    s[182:197] = 0.3
+    s[197] = 0.0
     return s
 
 
@@ -68,12 +68,12 @@ def fill_buffer(
 
 
 # ---------------------------------------------------------------------------
-# Action selection & PPO-12 default dimension
+# Action selection & ENV-2 Schema v3 18-operator default dimension
 # ---------------------------------------------------------------------------
 
-def test_default_action_dim_is_14():
+def test_default_action_dim_is_18():
     default_cfg = PPOConfig(DEVICE="cpu")
-    assert default_cfg.ACTION_DIM == DEFAULT_ACTION_DIM == 14
+    assert default_cfg.ACTION_DIM == DEFAULT_ACTION_DIM == 18
 
 
 def test_action_in_valid_range(cfg):
@@ -102,12 +102,12 @@ def test_deterministic_same_action(cfg):
     assert len(actions) == 1
 
 
-def test_uniform_14_operator_entropy_matches_ln14():
-    """Verify uniform 14-operator Categorical produces entropy ln(14) = 2.6391 (PPO-9 Step 3)."""
-    logits = torch.zeros((4, 14), dtype=torch.float32, requires_grad=True)
+def test_uniform_18_operator_entropy_matches_ln18():
+    """Verify uniform 18-operator Categorical produces entropy ln(18) (ENV-2)."""
+    logits = torch.zeros((4, 18), dtype=torch.float32, requires_grad=True)
     dist = Categorical(logits=logits)
     ent = entropy_loss(dist)
-    assert float(ent.item()) == pytest.approx(math.log(14.0), abs=1e-5)
+    assert float(ent.item()) == pytest.approx(math.log(18.0), abs=1e-5)
     ent.backward()
     assert logits.grad is not None and torch.all(torch.isfinite(logits.grad))
 
@@ -156,7 +156,7 @@ def test_ppo_update_returns_finite_losses_and_epoch_history(cfg):
 def test_kl_early_stopping_triggers_on_large_step():
     """Verify KL threshold breach stops outer epoch loop early (PPO-7 Steps 6–9)."""
     tight_cfg = PPOConfig(
-        ACTION_DIM=14,
+        ACTION_DIM=18,
         ROLLOUT_LENGTH=32,
         PPO_EPOCHS=10,
         MINIBATCH_SIZE=8,
@@ -179,7 +179,7 @@ def test_kl_early_stopping_triggers_on_large_step():
 def test_kl_within_threshold_completes_all_epochs():
     """Verify all 10 epochs execute when KL stays below TARGET_KL (PPO-7 Step 9)."""
     gentle_cfg = PPOConfig(
-        ACTION_DIM=14,
+        ACTION_DIM=18,
         ROLLOUT_LENGTH=32,
         PPO_EPOCHS=10,
         MINIBATCH_SIZE=16,
@@ -204,10 +204,10 @@ def test_kl_within_threshold_completes_all_epochs():
 # ---------------------------------------------------------------------------
 
 def test_v2_checkpoint_round_trip_and_provenance_isolation(tmp_path):
-    cfg14 = PPOConfig(ACTION_DIM=14, ROLLOUT_LENGTH=16, PPO_EPOCHS=2, MINIBATCH_SIZE=8, DEVICE="cpu")
-    agent1 = PPOAgent(cfg14)
-    buf = RolloutBuffer(cfg14, device="cpu", states_normalized=True)
-    fill_buffer(buf, cfg14, agent1)
+    cfg18 = PPOConfig(ACTION_DIM=18, ROLLOUT_LENGTH=16, PPO_EPOCHS=2, MINIBATCH_SIZE=8, DEVICE="cpu")
+    agent1 = PPOAgent(cfg18)
+    buf = RolloutBuffer(cfg18, device="cpu", states_normalized=True)
+    fill_buffer(buf, cfg18, agent1)
     agent1.update(buf)
 
     live_path = str(tmp_path / "live_v2.pt")
@@ -219,14 +219,24 @@ def test_v2_checkpoint_round_trip_and_provenance_isolation(tmp_path):
     raw_ckpt = torch.load(live_path, map_location="cpu", weights_only=True)
     assert raw_ckpt["checkpoint_version"] == CHECKPOINT_VERSION == 2
 
-    # Live loader MUST reject mock checkpoint even with matching 14 actions (PPO-12 Step 5)
-    agent2 = PPOAgent(cfg14)
+    # Live loader MUST reject mock checkpoint even with matching 18 actions (PPO-12 Step 5)
+    agent2 = PPOAgent(cfg18)
     before_w = {k: v.clone() for k, v in agent2.actor.state_dict().items()}
     with pytest.raises(ValueError, match="environment='mock' rejected"):
         agent2.load(mock_path, expected_environment="live_afl")
     # Failed load must not mutate active agent weights (PPO-10 Acceptance Criterion 3)
     for k, v in agent2.actor.state_dict().items():
         assert torch.equal(v, before_w[k])
+
+    # Pre-ENV-2 legacy 192-D / 14-action checkpoint MUST be rejected by Schema v3 loader
+    legacy_ckpt_path = str(tmp_path / "legacy_192d_14a.pt")
+    legacy_payload = dict(raw_ckpt)
+    legacy_payload["state_schema_version"] = 2
+    legacy_payload["state_dim"] = 192
+    legacy_payload["action_dim"] = 14
+    torch.save(legacy_payload, legacy_ckpt_path)
+    with pytest.raises(ValueError, match="STATE_DIM"):
+        agent2.load(legacy_ckpt_path, expected_environment="live_afl")
 
     # Compatible live checkpoint restores parameters, float64 normalizer, counters & predictions
     agent2.load(live_path, expected_environment="live_afl")
@@ -250,29 +260,36 @@ def test_v2_checkpoint_round_trip_and_provenance_isolation(tmp_path):
 
 
 def test_legacy_v1_checkpoint_migration(tmp_path):
-    """Verify trusted v1 -> v2 migration produces weights_only=True compatible file (PPO-10 Step 7)."""
-    cfg14 = PPOConfig(ACTION_DIM=14, DEVICE="cpu")
-    agent = PPOAgent(cfg14)
+    """Verify v1 -> v2 migration validates Schema v3 dimensions and rejects 192-D/14-action."""
+    cfg18 = PPOConfig(ACTION_DIM=18, DEVICE="cpu")
+    agent = PPOAgent(cfg18)
     legacy_path = str(tmp_path / "legacy_v1.pt")
     migrated_path = str(tmp_path / "migrated_v2.pt")
 
     legacy_dict = {
         "version": 1,
-        "state_dim": 192,
-        "action_dim": 14,
+        "state_dim": 198,
+        "action_dim": 18,
         "step": 5,
         "actor_state": agent.actor.state_dict(),
         "critic_state": agent.critic.state_dict(),
         "actor_opt": agent._actor_opt.state_dict(),
         "critic_opt": agent._critic_opt.state_dict(),
         "normalizer": agent._preprocessor.state_dict(),  # contains NumPy float64 arrays
-        "config": {"STATE_DIM": 192, "ACTION_DIM": 14, "PPO_EPOCHS": 10},
+        "config": {"STATE_DIM": 198, "ACTION_DIM": 18, "PPO_EPOCHS": 10},
     }
     torch.save(legacy_dict, legacy_path)
 
     migrate_legacy_checkpoint(legacy_path, migrated_path, environment="live_afl")
 
-    restored = PPOAgent(cfg14)
+    restored = PPOAgent(cfg18)
     restored.load(migrated_path, expected_environment="live_afl")
     assert restored.policy_version == 5
     assert restored.global_epoch == 50
+
+    # Pre-ENV-2 192-D / 14-action legacy file must fail cleanly instead of silent corruption
+    incompat_path = str(tmp_path / "legacy_192d.pt")
+    incompat_out = str(tmp_path / "migrated_192d.pt")
+    torch.save({"state_dim": 192, "action_dim": 14, "normalizer": {"n": 1, "dim": 64, "mean": np.zeros(64), "M2": np.zeros(64)}}, incompat_path)
+    with pytest.raises(ValueError, match="Incompatible checkpoint dimensions"):
+        migrate_legacy_checkpoint(incompat_path, incompat_out, environment="live_afl")

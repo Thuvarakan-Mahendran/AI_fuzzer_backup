@@ -16,42 +16,42 @@ def cfg():
 
 def test_actor_output_shape(cfg):
     actor = Actor(cfg)
-    x = torch.zeros(1, 192)
+    x = torch.zeros(1, 198)
     out = actor(x)
     assert out.shape == (1, cfg.ACTION_DIM), f"Expected (1,{cfg.ACTION_DIM}), got {out.shape}"
 
 
 def test_critic_output_shape(cfg):
     critic = Critic(cfg)
-    x = torch.zeros(1, 192)
+    x = torch.zeros(1, 198)
     out = critic(x)
     assert out.shape == (1, 1), f"Expected (1,1), got {out.shape}"
 
 
 def test_actor_batch(cfg):
     actor = Actor(cfg)
-    x = torch.zeros(32, 192)
+    x = torch.zeros(32, 198)
     out = actor(x)
     assert out.shape == (32, cfg.ACTION_DIM)
 
 
 def test_critic_batch(cfg):
     critic = Critic(cfg)
-    x = torch.zeros(32, 192)
+    x = torch.zeros(32, 198)
     out = critic(x)
     assert out.shape == (32, 1)
 
 
 def test_actor_finite_output(cfg):
     actor = Actor(cfg)
-    x = torch.randn(16, 192)
+    x = torch.randn(16, 198)
     out = actor(x)
     assert torch.all(torch.isfinite(out)), "Actor output contains non-finite values"
 
 
 def test_critic_finite_output(cfg):
     critic = Critic(cfg)
-    x = torch.randn(16, 192)
+    x = torch.randn(16, 198)
     out = critic(x)
     assert torch.all(torch.isfinite(out)), "Critic output contains non-finite values"
 
@@ -60,7 +60,7 @@ def test_actor_distribution(cfg):
     """Actor distribution sums to 1 (probability)."""
     from torch.distributions import Categorical
     actor = Actor(cfg)
-    x = torch.zeros(4, 192)
+    x = torch.zeros(4, 198)
     dist = actor.get_distribution(x)
     probs_sum = dist.probs.sum(dim=-1)
     assert torch.allclose(probs_sum, torch.ones(4), atol=1e-5), \
@@ -75,11 +75,11 @@ def test_invalid_state_dim_wrong_shape(cfg):
         actor(x)
 
 
-def test_default_14_action_network_shapes():
-    """Default PPOConfig produces 14-action Actor outputs matching live fuzzer (PPO-12)."""
-    cfg14 = PPOConfig()
-    actor = Actor(cfg14)
-    critic = Critic(cfg14)
-    x = torch.zeros(8, 192)
-    assert actor(x).shape == (8, 14)
+def test_default_18_action_network_shapes():
+    """Default PPOConfig produces 18-action Actor outputs matching Schema v3 mutator (ENV-2)."""
+    cfg18 = PPOConfig()
+    actor = Actor(cfg18)
+    critic = Critic(cfg18)
+    x = torch.zeros(8, 198)
+    assert actor(x).shape == (8, 18)
     assert critic(x).shape == (8, 1)

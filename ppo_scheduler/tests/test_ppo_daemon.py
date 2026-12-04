@@ -19,7 +19,7 @@ from ppo_scheduler.ppo_daemon import (
     MONITOR_WINDOW_DECISIONS,
     PPOMetricsRecorder,
     PeriodicCheckpointManager,
-    decode_192d_state,
+    decode_state,
     handle_client,
     validate_update_metrics,
 )
@@ -58,16 +58,17 @@ def make_raw_mut_req(
     queue_cur_changed=0,
     delta_edges=0,
     found_crash=0,
+    found_new_bug=0,
     last_op=2,
 ):
-    """Build a 283-byte binary MSG_MUT_REQ datagram."""
+    """Build a 308-byte binary Schema v3 MSG_MUT_REQ datagram."""
     cov = bytes([0xAA] * 16)  # 16 bytes = 128 bits
-    hist = [0.0] * 64
-    hist[0] = 0.05  # bounded usage EMA
-    hist[16] = 0.02  # success EMA
-    if last_op is not None and 0 <= last_op < 14:
-        hist[32 + last_op] = 1.0
-    hist[48] = 0.1  # telemetry cov density
+    hist = [0.0] * 70
+    hist[0] = 0.05   # bounded usage EMA [0:18]
+    hist[18] = 0.02  # success EMA [18:36]
+    if last_op is not None and 0 <= last_op < 18:
+        hist[36 + last_op] = 1.0  # last_op [36:54]
+    hist[54] = 0.1   # telemetry cov density [54:70]
     return struct.pack(
         MUT_REQ_FMT,
         MSG_MUT_REQ,
@@ -77,15 +78,16 @@ def make_raw_mut_req(
         int(queue_cur_changed),
         int(delta_edges),
         int(found_crash),
+        int(found_new_bug),
     )
 
 
-def test_decode_192d_state():
+def test_decode_schema_v3_198d_state():
     cov_bytes = bytes([0x01] + [0x00] * 15)  # first byte is 0b00000001
-    hist = tuple([0.0] * 64)
-    state = decode_192d_state(cov_bytes, hist, action_dim=14)
+    hist = tuple([0.0] * 70)
+    state = decode_state(cov_bytes, hist, action_dim=18)
 
-    assert state.shape == (192,)
+    assert state.shape == (198,)
     assert state.dtype == np.float32
     assert state[7] == 1.0
     assert np.all(state[128:] == 0.0)
@@ -110,7 +112,7 @@ def test_validate_update_metrics_rejects_missing_or_nan():
 
 
 def test_handle_client_single_step_inference_only():
-    config = PPOConfig(ACTION_DIM=14, ROLLOUT_LENGTH=128, DEVICE="cpu")
+    config = PPOConfig(ACTION_DIM=18, ROLLOUT_LENGTH=128, DEVICE="cpu")
     agent = PPOAgent(config)
 
     reqs = [make_raw_mut_req(reward=0.0), make_raw_mut_req(reward=0.25), make_raw_mut_req(reward=0.50)]
@@ -126,13 +128,13 @@ def test_handle_client_single_step_inference_only():
         assert len(resp) == MUT_RESP_SIZE
         unpacked = unpack_mut_resp(resp)
         assert unpacked["msg_type"] == MSG_MUT_RESP
-        assert 0 <= unpacked["action"] < 14
+        assert 0 <= unpacked["action"] < 18
 
 
 def test_synchronous_rollout_update_csv_and_plot(tmp_path):
     """129 requests complete 1 synchronous 128-step rollout before issuing action #129 (PPO-5/6/8)."""
     config = PPOConfig(
-        ACTION_DIM=14,
+        ACTION_DIM=18,
         ROLLOUT_LENGTH=128,
         PPO_EPOCHS=4,
         MINIBATCH_SIZE=32,
@@ -185,7 +187,7 @@ def test_synchronous_rollout_update_csv_and_plot(tmp_path):
 def test_action_monitoring_1280_window_and_outcome_attribution(tmp_path):
     """Verify 1,280-decision monitoring window, outcome attribution, and None for unexecuted ops (PPO-9)."""
     config = PPOConfig(
-        ACTION_DIM=14,
+        ACTION_DIM=18,
         ROLLOUT_LENGTH=128,
         PPO_EPOCHS=2,
         MINIBATCH_SIZE=32,
@@ -199,6 +201,7 @@ def test_action_monitoring_1280_window_and_outcome_attribution(tmp_path):
             reward=2.0 if (i % 5 == 0) else 0.0,
             delta_edges=1 if (i % 5 == 0) else 0,
             found_crash=1 if (i == 50) else 0,
+            found_new_bug=1 if (i == 60) else 0,
         )
         for i in range(MONITOR_WINDOW_DECISIONS + 5)
     ]
@@ -219,7 +222,24 @@ def test_action_monitoring_1280_window_and_outcome_attribution(tmp_path):
     assert sum(first["sampled_counts"]) == 1280
     assert sum(first["executed_counts"]) == 1279
     assert first["collection_entropy"] is not None
-    assert len(first["mean_probabilities"]) == 14
+    assert len(first["mean_probabilities"]) == 18
+    assert sum(op["crash_count"] for op in first["per_operator_outcomes"]) == 1
+    assert sum(op["new_bug_count"] for op in first["per_operator_outcomes"]) == 1
+    # Under default reward_mode="crash_only", only confirmed crashes count as training faults
+    assert sum(op["fault_count"] for op in first["per_operator_outcomes"]) == 1
+    assert all("operator_name" in op for op in first["per_operator_outcomes"])
+
+    # Under generalized_fault mode, both crashes and non-crashing new bugs count toward fault_count
+    cfg_gf = PPOConfig(ACTION_DIM=18, REWARD_MODE="generalized_fault", DEVICE="cpu")
+    rec_gf = PPOMetricsRecorder(str(tmp_path / "mon_metrics_gf"))
+    reqs_gf = [
+        make_raw_mut_req(reward=0.0, found_crash=(1 if i == 5 else 0), found_new_bug=(1 if i == 6 else 0))
+        for i in range(10)
+    ]
+    handle_client(MockConnection(reqs_gf), PPOAgent(cfg_gf), cfg_gf, enable_training=False, metrics_recorder=rec_gf)
+    with open(rec_gf.action_jsonl_path, "r", encoding="utf-8") as f_gf:
+        rec_gf_last = json.loads(f_gf.readline())
+    assert sum(op["fault_count"] or 0 for op in rec_gf_last["per_operator_outcomes"]) == 2
 
     # Trailing window attributes decision #1280's delayed feedback on request #1281!
     assert second["flush_reason"] == "session_end_flush"
@@ -237,7 +257,7 @@ def test_action_monitoring_1280_window_and_outcome_attribution(tmp_path):
 def test_periodic_checkpoint_retention_and_final_save(tmp_path):
     """Verify periodic checkpoint retention (latest 3) + final checkpoint save (PPO-11)."""
     config = PPOConfig(
-        ACTION_DIM=14,
+        ACTION_DIM=18,
         ROLLOUT_LENGTH=8,
         PPO_EPOCHS=1,
         MINIBATCH_SIZE=4,

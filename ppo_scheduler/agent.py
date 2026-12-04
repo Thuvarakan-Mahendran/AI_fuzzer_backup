@@ -564,6 +564,7 @@ class PPOAgent:
             "environment":          str(environment),
             "state_dim":            int(self._config.STATE_DIM),
             "action_dim":           int(self._config.ACTION_DIM),
+            "reward_mode":          str(self._config.REWARD_MODE),
             "step":                 int(self._step),
             "policy_version":       int(self._step),
             "global_epoch":         int(self._global_epoch),
@@ -617,18 +618,19 @@ class PPOAgent:
             if req_key not in ckpt:
                 raise ValueError(f"Checkpoint missing required key '{req_key}'")
 
-        if ckpt.get("state_dim") != 192:
+        if ckpt.get("state_dim") != self._config.STATE_DIM:
             raise ValueError(
-                f"Checkpoint STATE_DIM={ckpt.get('state_dim')} ≠ 192."
+                f"Checkpoint STATE_DIM={ckpt.get('state_dim')} != {self._config.STATE_DIM} "
+                f"(Schema v{self._config.STATE_SCHEMA_VERSION}; start with fresh weights after ENV-2)."
             )
         if ckpt.get("action_dim") != self._config.ACTION_DIM:
             raise ValueError(
-                f"Checkpoint ACTION_DIM={ckpt.get('action_dim')} ≠ "
+                f"Checkpoint ACTION_DIM={ckpt.get('action_dim')} != "
                 f"{self._config.ACTION_DIM}."
             )
         if ckpt.get("state_schema_version") != self._config.STATE_SCHEMA_VERSION:
             raise ValueError(
-                f"Checkpoint STATE_SCHEMA_VERSION={ckpt.get('state_schema_version')} ≠ "
+                f"Checkpoint STATE_SCHEMA_VERSION={ckpt.get('state_schema_version')} != "
                 f"{self._config.STATE_SCHEMA_VERSION}."
             )
 
@@ -645,8 +647,12 @@ class PPOAgent:
         cfg_meta = ckpt.get("config")
         if not isinstance(cfg_meta, dict):
             raise ValueError("Checkpoint 'config' metadata must be a dictionary.")
-        if cfg_meta.get("STATE_DIM", 192) != 192 or cfg_meta.get("ACTION_DIM") != self._config.ACTION_DIM:
-            raise ValueError("Checkpoint 'config' dimensions conflict with header metadata.")
+        if (
+            cfg_meta.get("STATE_DIM") != self._config.STATE_DIM
+            or cfg_meta.get("ACTION_DIM") != self._config.ACTION_DIM
+            or cfg_meta.get("STATE_SCHEMA_VERSION") != self._config.STATE_SCHEMA_VERSION
+        ):
+            raise ValueError("Checkpoint 'config' dimensions/schema conflict with active config.")
 
         step_val = ckpt.get("step")
         global_ep_val = ckpt.get("global_epoch")

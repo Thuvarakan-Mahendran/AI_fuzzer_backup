@@ -439,8 +439,9 @@ struct modbus_context {
     k_work server_work;
 };
 
-/* Forward declaration of the full server dispatcher */
+/* Forward declaration of the full server dispatcher and context accessor */
 bool modbus_server_handler(struct modbus_context *ctx);
+const struct modbus_context *modbus_rtu_get_context(void);
 
 /* =========================================================================
  * Miscellaneous helpers
@@ -449,8 +450,23 @@ bool modbus_server_handler(struct modbus_context *ctx);
 #define ARRAY_SIZE(arr)  (sizeof(arr) / sizeof((arr)[0]))
 #define BIT(n)           (1U << (n))
 
-#include <assert.h>
-#define __ASSERT(cond, fmt, ...)  assert(cond)
-#define __ASSERT_NO_MSG(cond)     assert(cond)
+/* ENV-8: NDEBUG-immune cross-architecture fault assertions */
+#define __ASSERT(cond, fmt, ...)                                              \
+    do {                                                                      \
+        if (!(cond)) {                                                        \
+            fprintf(stderr, "[MODBUS_ASSERT] %s:%d: " fmt "\n",               \
+                    __FILE__, __LINE__, ##__VA_ARGS__);                       \
+            abort();                                                          \
+        }                                                                     \
+    } while (0)
+
+#define __ASSERT_NO_MSG(cond)                                                 \
+    do {                                                                      \
+        if (!(cond)) {                                                        \
+            fprintf(stderr, "[MODBUS_ASSERT] %s:%d: %s\n",                    \
+                    __FILE__, __LINE__, #cond);                               \
+            abort();                                                          \
+        }                                                                     \
+    } while (0)
 
 #endif /* ZEPHYR_COMPAT_H */

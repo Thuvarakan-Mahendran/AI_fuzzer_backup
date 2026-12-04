@@ -1,9 +1,13 @@
 """
 socket_server.py – Reusable AF_UNIX SOCK_SEQPACKET server & packet codec.
 
-Provides:
-  - Exact binary packing / unpacking matching ipc_bridge/common/protocol.h.
-  - IPCServer: Lifecycle management, stale-socket unlinking, connection handling.
+Schema v3 (ENV-2 + ENV-3):
+  - TOTAL_OPERATORS = 18
+  - HISTORY_FLOATS  = 70  (198-D PPO state = 128 cov + 70 history)
+  - MSG_MUT_REQ     = 308 bytes (<B f 16s 70f B I B B)
+  - MSG_DL_REWARD   = 15 bytes  (<B I I B B I)
+  - Rejects incompatible legacy payload lengths explicitly instead of silently
+    decoding mismatched wire versions.
 """
 
 from __future__ import annotations
@@ -11,15 +15,15 @@ from __future__ import annotations
 import logging
 import os
 import select
-import signal
 import socket
 import struct
-import sys
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 # ---------------------------------------------------------------------------
-# Protocol constants
+# Protocol constants (Schema v3)
 # ---------------------------------------------------------------------------
+IPC_PROTOCOL_SCHEMA_VERSION = 3
+
 DEFAULT_SOCKET_PATH = "/tmp/afl_ai_bridge.sock"
 DL_SOCKET_PATH      = "/tmp/afl_dl_bridge.sock"
 
@@ -34,17 +38,15 @@ MSG_DL_REWARD    = 0x07
 MUT_BATCH_MAX   = 1
 TRACE_STEPS_MAX = 512
 TRACE_PATH_MAX  = 256
-TOTAL_OPERATORS = 14
+TOTAL_OPERATORS = 18
+HISTORY_FLOATS  = 70
 
 # Struct formats (little-endian native __attribute__((packed)))
-MUT_REQ_LEGACY_FMT  = "<B f 16s 64f B"
-MUT_REQ_LEGACY_SIZE = struct.calcsize(MUT_REQ_LEGACY_FMT)  # 278 bytes
-
-MUT_REQ_FMT   = "<B f 16s 64f B I B"
-MUT_REQ_SIZE  = struct.calcsize(MUT_REQ_FMT)               # 283 bytes
+MUT_REQ_FMT   = f"<B f 16s {HISTORY_FLOATS}f B I B B"
+MUT_REQ_SIZE  = struct.calcsize(MUT_REQ_FMT)               # 308 bytes
 
 MUT_RESP_FMT  = "<B H"
-MUT_RESP_SIZE = struct.calcsize(MUT_RESP_FMT)  # 3 bytes
+MUT_RESP_SIZE = struct.calcsize(MUT_RESP_FMT)              # 3 bytes
 
 SEED_QUERY_HEADER_FMT  = "<B I I"
 SEED_QUERY_HEADER_SIZE = struct.calcsize(SEED_QUERY_HEADER_FMT) # 9 bytes
@@ -54,16 +56,16 @@ SEED_QUERY_FMT         = "<B I I" + "H B B" * TRACE_STEPS_MAX
 SEED_QUERY_SIZE        = struct.calcsize(SEED_QUERY_FMT)        # 2057 bytes
 
 SEED_VERD_FMT  = "<B f B"
-SEED_VERD_SIZE = struct.calcsize(SEED_VERD_FMT) # 6 bytes
+SEED_VERD_SIZE = struct.calcsize(SEED_VERD_FMT)            # 6 bytes
 
 TRACE_SUBMIT_FMT  = f"<B I {TRACE_PATH_MAX}s"
-TRACE_SUBMIT_SIZE = struct.calcsize(TRACE_SUBMIT_FMT) # 261 bytes
+TRACE_SUBMIT_SIZE = struct.calcsize(TRACE_SUBMIT_FMT)      # 261 bytes
 
 TRACE_SCORE_FMT  = "<B f B"
-TRACE_SCORE_SIZE = struct.calcsize(TRACE_SCORE_FMT)   # 6 bytes
+TRACE_SCORE_SIZE = struct.calcsize(TRACE_SCORE_FMT)        # 6 bytes
 
-DL_REWARD_FMT  = "<B I I B I"
-DL_REWARD_SIZE = struct.calcsize(DL_REWARD_FMT)       # 14 bytes
+DL_REWARD_FMT  = "<B I I B B I"
+DL_REWARD_SIZE = struct.calcsize(DL_REWARD_FMT)            # 15 bytes
 
 logger = logging.getLogger("ipc_bridge.server")
 
@@ -73,36 +75,36 @@ logger = logging.getLogger("ipc_bridge.server")
 # ---------------------------------------------------------------------------
 
 def unpack_mut_req(data: bytes) -> Dict[str, Any]:
-    """Unpack raw binary payload into a structured MSG_MUT_REQ dictionary."""
-    if len(data) >= MUT_REQ_SIZE:
-        fields = struct.unpack_from(MUT_REQ_FMT, data)
-        msg_type = fields[0]
-        deferred_reward = fields[1]
-        coverage_vec = fields[2]
-        history_vec = fields[3:67]
-        queue_cur_changed = fields[67]
-        delta_edges: Optional[int] = int(fields[68])
-        found_crash: Optional[int] = int(fields[69])
-    elif len(data) >= MUT_REQ_LEGACY_SIZE:
-        fields = struct.unpack_from(MUT_REQ_LEGACY_FMT, data)
-        msg_type = fields[0]
-        deferred_reward = fields[1]
-        coverage_vec = fields[2]
-        history_vec = fields[3:67]
-        queue_cur_changed = fields[67]
-        delta_edges = None
-        found_crash = None
-    else:
-        raise ValueError(f"Payload too short for MSG_MUT_REQ: {len(data)} < {MUT_REQ_LEGACY_SIZE}")
+    """Unpack raw 308-byte Schema v3 binary payload into a MSG_MUT_REQ dict."""
+    if len(data) != MUT_REQ_SIZE:
+        raise ValueError(
+            f"Incompatible MSG_MUT_REQ length {len(data)} (expected {MUT_REQ_SIZE} bytes "
+            f"for IPC schema v{IPC_PROTOCOL_SCHEMA_VERSION})."
+        )
+
+    fields = struct.unpack(MUT_REQ_FMT, data)
+    msg_type = fields[0]
+    if msg_type != MSG_MUT_REQ:
+        raise ValueError(f"Invalid MSG_MUT_REQ type tag: 0x{msg_type:02x}")
+
+    deferred_reward = fields[1]
+    coverage_vec = fields[2]
+    history_end = 3 + HISTORY_FLOATS
+    history_vec = fields[3:history_end]
+    queue_cur_changed = fields[history_end]
+    delta_edges = int(fields[history_end + 1])
+    found_crash = int(fields[history_end + 2])
+    found_new_bug = int(fields[history_end + 3])
 
     return {
         "msg_type": msg_type,
         "deferred_reward": float(deferred_reward),
         "coverage_vec": coverage_vec,        # 16 bytes (128 bits)
-        "history_vec": tuple(history_vec),   # 64 float32 values
+        "history_vec": tuple(history_vec),   # 70 float32 values
         "queue_cur_changed": int(queue_cur_changed),
         "delta_edges": delta_edges,
         "found_crash": found_crash,
+        "found_new_bug": found_new_bug,
     }
 
 
@@ -113,12 +115,15 @@ def pack_mut_req(
     queue_cur_changed: int = 0,
     delta_edges: int = 0,
     found_crash: int = 0,
+    found_new_bug: int = 0,
 ) -> bytes:
-    """Pack a 283-byte MSG_MUT_REQ datagram."""
+    """Pack a 308-byte Schema v3 MSG_MUT_REQ datagram."""
     if len(coverage_vec) != 16:
         raise ValueError(f"coverage_vec must be 16 bytes, got {len(coverage_vec)}")
-    if len(history_vec) != 64:
-        raise ValueError(f"history_vec must have 64 floats, got {len(history_vec)}")
+    if len(history_vec) != HISTORY_FLOATS:
+        raise ValueError(
+            f"history_vec must have {HISTORY_FLOATS} floats, got {len(history_vec)}"
+        )
     return struct.pack(
         MUT_REQ_FMT,
         MSG_MUT_REQ,
@@ -128,23 +133,30 @@ def pack_mut_req(
         int(queue_cur_changed),
         int(delta_edges),
         int(found_crash),
+        int(found_new_bug),
     )
 
 
 def pack_mut_resp(action: int | Sequence[int], count: Optional[int] = None) -> bytes:
-    """Pack single scheduled operator ID into a 3-byte MSG_MUT_RESP datagram."""
+    """Pack single scheduled operator ID (0..17) into a 3-byte MSG_MUT_RESP datagram."""
     if isinstance(action, (list, tuple)):
         act = int(action[0]) if len(action) > 0 else 0
     else:
         act = int(action)
+    if act < 0 or act >= TOTAL_OPERATORS:
+        raise ValueError(f"Operator ID {act} out of bounds [0, {TOTAL_OPERATORS - 1}]")
     return struct.pack(MUT_RESP_FMT, MSG_MUT_RESP, act)
 
 
 def unpack_mut_resp(data: bytes) -> Dict[str, Any]:
     """Unpack 3-byte MSG_MUT_RESP datagram."""
-    if len(data) < MUT_RESP_SIZE:
-        raise ValueError(f"Payload too short for MSG_MUT_RESP: {len(data)} < {MUT_RESP_SIZE}")
-    msg_type, action = struct.unpack_from(MUT_RESP_FMT, data)
+    if len(data) != MUT_RESP_SIZE:
+        raise ValueError(f"Invalid MSG_MUT_RESP size {len(data)} != {MUT_RESP_SIZE}")
+    msg_type, action = struct.unpack(MUT_RESP_FMT, data)
+    if msg_type != MSG_MUT_RESP:
+        raise ValueError(f"Invalid MSG_MUT_RESP type tag: 0x{msg_type:02x}")
+    if action >= TOTAL_OPERATORS:
+        raise ValueError(f"Received out-of-range operator ID {action} >= {TOTAL_OPERATORS}")
     return {"msg_type": msg_type, "action": action}
 
 
@@ -180,10 +192,12 @@ def pack_seed_verd(q_value: float, accept: int) -> bytes:
 
 def unpack_trace_submit(data: bytes) -> Dict[str, Any]:
     """Unpack raw binary payload into a structured MSG_TRACE_SUBMIT dictionary."""
-    if len(data) < TRACE_SUBMIT_SIZE:
-        raise ValueError(f"Payload too short for MSG_TRACE_SUBMIT: {len(data)} < {TRACE_SUBMIT_SIZE}")
+    if len(data) != TRACE_SUBMIT_SIZE:
+        raise ValueError(f"Invalid MSG_TRACE_SUBMIT size {len(data)} != {TRACE_SUBMIT_SIZE}")
 
-    msg_type, seed_id, trace_path_raw = struct.unpack_from(TRACE_SUBMIT_FMT, data)
+    msg_type, seed_id, trace_path_raw = struct.unpack(TRACE_SUBMIT_FMT, data)
+    if msg_type != MSG_TRACE_SUBMIT:
+        raise ValueError(f"Invalid MSG_TRACE_SUBMIT type tag: 0x{msg_type:02x}")
     trace_path = trace_path_raw.split(b"\x00", 1)[0].decode("utf-8", errors="replace")
 
     return {
@@ -202,10 +216,12 @@ def pack_trace_submit(seed_id: int, trace_path: str) -> bytes:
 
 def unpack_trace_score(data: bytes) -> Dict[str, Any]:
     """Unpack raw binary payload into a structured MSG_TRACE_SCORE dictionary."""
-    if len(data) < TRACE_SCORE_SIZE:
-        raise ValueError(f"Payload too short for MSG_TRACE_SCORE: {len(data)} < {TRACE_SCORE_SIZE}")
+    if len(data) != TRACE_SCORE_SIZE:
+        raise ValueError(f"Invalid MSG_TRACE_SCORE size {len(data)} != {TRACE_SCORE_SIZE}")
 
-    msg_type, q_value, accept = struct.unpack_from(TRACE_SCORE_FMT, data)
+    msg_type, q_value, accept = struct.unpack(TRACE_SCORE_FMT, data)
+    if msg_type != MSG_TRACE_SCORE:
+        raise ValueError(f"Invalid MSG_TRACE_SCORE type tag: 0x{msg_type:02x}")
     return {
         "msg_type": msg_type,
         "q_value": float(q_value),
@@ -219,28 +235,43 @@ def pack_trace_score(q_value: float, accept: int) -> bytes:
 
 
 def unpack_dl_reward(data: bytes) -> Dict[str, Any]:
-    """Unpack raw binary payload into a structured MSG_DL_REWARD dictionary."""
-    if len(data) < DL_REWARD_SIZE:
-        raise ValueError(f"Payload too short for MSG_DL_REWARD: {len(data)} < {DL_REWARD_SIZE}")
+    """Unpack raw 15-byte Schema v3 payload into a MSG_DL_REWARD dictionary."""
+    if len(data) != DL_REWARD_SIZE:
+        raise ValueError(
+            f"Incompatible MSG_DL_REWARD length {len(data)} != {DL_REWARD_SIZE} "
+            f"(IPC schema v{IPC_PROTOCOL_SCHEMA_VERSION})."
+        )
 
-    msg_type, seed_id, delta_edges, found_crash, total_execs = struct.unpack_from(DL_REWARD_FMT, data)
+    msg_type, seed_id, delta_edges, found_crash, found_new_bug, total_execs = struct.unpack(
+        DL_REWARD_FMT, data
+    )
+    if msg_type != MSG_DL_REWARD:
+        raise ValueError(f"Invalid MSG_DL_REWARD type tag: 0x{msg_type:02x}")
     return {
         "msg_type": msg_type,
         "seed_id": int(seed_id),
         "delta_edges": int(delta_edges),
         "found_crash": int(found_crash),
+        "found_new_bug": int(found_new_bug),
         "total_execs": int(total_execs),
     }
 
 
-def pack_dl_reward(seed_id: int, delta_edges: int, found_crash: int, total_execs: int) -> bytes:
-    """Pack seed fuzzing outcome into a 14-byte MSG_DL_REWARD datagram."""
+def pack_dl_reward(
+    seed_id: int,
+    delta_edges: int,
+    found_crash: int,
+    total_execs: int,
+    found_new_bug: int = 0,
+) -> bytes:
+    """Pack seed fuzzing outcome into a 15-byte Schema v3 MSG_DL_REWARD datagram."""
     return struct.pack(
         DL_REWARD_FMT,
         MSG_DL_REWARD,
         int(seed_id),
         int(delta_edges),
         int(found_crash),
+        int(found_new_bug),
         int(total_execs),
     )
 

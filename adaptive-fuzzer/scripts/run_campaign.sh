@@ -1,203 +1,453 @@
 #!/usr/bin/env bash
 # =============================================================================
-# run_campaign.sh – Unified Orchestrator for Adaptive Fuzzing Campaigns
+# run_campaign.sh – Unified Orchestrator for Native & Baseline Fuzzing Campaigns
 #
-# Aligned with IEEE DSN 2025:
-#   "Adaptive Fuzzing Framework for Embedded Systems Vulnerability Detection
-#    Using Reinforcement and Deep Learning"
-#
-# Features:
-#   1. Starts PPO Mutation Scheduler daemon (ppo_daemon.py) on UNIX socket
-#   2. Starts DL Seed Prioritization daemon (dl_daemon.py) on UNIX socket
-#   3. Waits for IPC socket handshakes before launching AFL++
-#   4. Binds AFL++ Custom Mutator (libmutator.so)
-#   5. Launches AFL++ campaign with specified duration (default: 12h = 43200s)
-#   6. Handles clean shutdown (SIGINT/SIGTERM) to stop daemons gracefully
+# Supports:
+#   - Modes:    adaptive (default), random (18-op uniform baseline), stock_afl
+#   - Targets:  base64, md5sum, uniq, who, modbus, uart
+#   - ENV-2:    Schema v3 (198-D state, 18 operators)
+#   - ENV-3:    MAP_SHARED LAVA bug SHM, crash_only vs generalized_fault rewards
+#   - ENV-4:    Local instrumented AFLplusplus + manifest.json + evaluate_campaign.py
+#   - ENV-8:    ASan abort_on_error=1 default + --sanitizer none (noasan embedded)
+#   - ENV-9:    Strict setup_host.sh --check unless --dev-allow-host-bypasses
+#   - ENV-10:   Per-target MUTATOR_MAX_SIZE_BYTES + matching afl-fuzz -G
 #
 # Usage:
-#   ./scripts/run_campaign.sh <target> [duration_seconds] [output_dir]
+#   ./scripts/run_campaign.sh [options] [<target> [duration_sec] [out_dir]]
 #
-# Examples:
-#   ./scripts/run_campaign.sh base64 43200        # 12-hour LAVA-M base64 campaign
-#   ./scripts/run_campaign.sh modbus 43200        # 12-hour Zephyr Modbus campaign
-#   ./scripts/run_campaign.sh uart 60             # 1-minute test campaign
+# Options:
+#   --target TARGET                    base64|md5sum|uniq|who|modbus|uart
+#   --duration SECONDS                 Campaign timeout for afl-fuzz -V (default: 43200)
+#   --out-dir PATH                     Campaign output directory
+#   --mode MODE                        adaptive|random|stock_afl (default: adaptive)
+#   --baseline MODE                    Alias for --mode
+#   --reward-mode MODE                 crash_only|generalized_fault (default: crash_only)
+#   --sanitizer SAN                    asan|none (default: asan; 'none' selects _noasan for modbus/uart)
+#   --max-size BYTES                   Override MUTATOR_MAX_SIZE_BYTES and afl-fuzz -G
+#   --python PATH                      Python interpreter (default: python3)
+#   --dev-allow-host-bypasses          Opt-in bypass for core_pattern/cpufreq/affinity (logged in manifest)
+#   --no-eval                          Skip post-campaign evaluate_campaign.py
 # =============================================================================
 
-set -e
+set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_DIR="$(dirname "$SCRIPT_DIR")"
 RESEARCH_DIR="$(dirname "$PROJECT_DIR")"
 
-# Target selection
-TARGET="${1:-base64}"
-DURATION="${2:-43200}"  # Default 12 hours (43,200s) per base paper Figure 4
+TARGET="base64"
+DURATION="43200"
+OUT_DIR=""
+MODE="adaptive"
+REWARD_MODE="crash_only"
+SANITIZER="asan"
+MAX_SIZE_OVERRIDE=""
+PYTHON_BIN="${PYTHON_BIN:-python3}"
+DEV_ALLOW_HOST_BYPASSES="${DEV_ALLOW_HOST_BYPASSES:-0}"
+RUN_EVAL=1
+
+POSITIONAL=()
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --target)
+            TARGET="${2:?Missing value for --target}"
+            shift 2
+            ;;
+        --duration)
+            DURATION="${2:?Missing value for --duration}"
+            shift 2
+            ;;
+        --out-dir)
+            OUT_DIR="${2:?Missing value for --out-dir}"
+            shift 2
+            ;;
+        --mode|--baseline)
+            MODE="${2:?Missing value for $1}"
+            shift 2
+            ;;
+        --reward-mode)
+            REWARD_MODE="${2:?Missing value for --reward-mode}"
+            shift 2
+            ;;
+        --sanitizer)
+            SANITIZER="${2:?Missing value for --sanitizer}"
+            shift 2
+            ;;
+        --max-size)
+            MAX_SIZE_OVERRIDE="${2:?Missing value for --max-size}"
+            shift 2
+            ;;
+        --python)
+            PYTHON_BIN="${2:?Missing value for --python}"
+            shift 2
+            ;;
+        --dev-allow-host-bypasses)
+            DEV_ALLOW_HOST_BYPASSES=1
+            shift
+            ;;
+        --no-eval)
+            RUN_EVAL=0
+            shift
+            ;;
+        -h|--help)
+            sed -n '2,31p' "$0"
+            exit 0
+            ;;
+        --*)
+            echo "[ERROR] Unknown option: $1" >&2
+            exit 2
+            ;;
+        *)
+            POSITIONAL+=("$1")
+            shift
+            ;;
+    esac
+done
+
+if [[ ${#POSITIONAL[@]} -ge 1 ]]; then
+    TARGET="${POSITIONAL[0]}"
+fi
+if [[ ${#POSITIONAL[@]} -ge 2 ]]; then
+    DURATION="${POSITIONAL[1]}"
+fi
+if [[ ${#POSITIONAL[@]} -ge 3 ]]; then
+    OUT_DIR="${POSITIONAL[2]}"
+fi
+
+case "$MODE" in
+    adaptive|random|stock_afl) ;;
+    *)
+        echo "[ERROR] Invalid --mode '$MODE' (expected: adaptive, random, stock_afl)" >&2
+        exit 2
+        ;;
+esac
+
+case "$REWARD_MODE" in
+    crash_only|generalized_fault) ;;
+    *)
+        echo "[ERROR] Invalid --reward-mode '$REWARD_MODE' (expected: crash_only, generalized_fault)" >&2
+        exit 2
+        ;;
+esac
+
+case "$SANITIZER" in
+    asan|none) ;;
+    *)
+        echo "[ERROR] Invalid --sanitizer '$SANITIZER' (expected: asan, none)" >&2
+        exit 2
+        ;;
+esac
+
 RUN_ID="$(date +%Y%m%d_%H%M%S)_$$"
-OUT_DIR="${3:-${PROJECT_DIR}/fuzzing_out/campaign_${TARGET}_${RUN_ID}}"
+if [[ -z "$OUT_DIR" ]]; then
+    OUT_DIR="${PROJECT_DIR}/fuzzing_out/campaign_${TARGET}_${MODE}_${RUN_ID}"
+fi
 CKPT_DIR="${OUT_DIR}/checkpoints"
 METRICS_DIR="${OUT_DIR}/metrics"
 
-# Socket paths
-AI_SOCK="/tmp/afl_ai_bridge.sock"
-DL_SOCK="/tmp/afl_dl_bridge.sock"
+AI_SOCK="/tmp/afl_ai_bridge_${RUN_ID}.sock"
+DL_SOCK="/tmp/afl_dl_bridge_${RUN_ID}.sock"
+LAVA_SHM_FILE="/dev/shm/lava_bug_${TARGET}_${RUN_ID}.shm"
 
-# Map target to binary, corpus, and arguments
+IS_LAVA=0
 case "$TARGET" in
     base64)
         BINARY="${PROJECT_DIR}/build/native/fuzzer_base64"
         CORPUS="${PROJECT_DIR}/corpus/lava_base64"
         EXTRA_ARGS="-d @@"
+        DEFAULT_MAX_SIZE=1048576
+        IS_LAVA=1
         ;;
     md5sum)
         BINARY="${PROJECT_DIR}/build/native/fuzzer_md5sum"
         CORPUS="${PROJECT_DIR}/corpus/lava_md5sum"
         EXTRA_ARGS="-c @@"
+        DEFAULT_MAX_SIZE=1048576
+        IS_LAVA=1
         ;;
     uniq)
         BINARY="${PROJECT_DIR}/build/native/fuzzer_uniq"
         CORPUS="${PROJECT_DIR}/corpus/lava_uniq"
         EXTRA_ARGS="@@"
+        DEFAULT_MAX_SIZE=1048576
+        IS_LAVA=1
         ;;
     who)
         BINARY="${PROJECT_DIR}/build/native/fuzzer_who"
         CORPUS="${PROJECT_DIR}/corpus/lava_who"
         EXTRA_ARGS="@@"
+        DEFAULT_MAX_SIZE=1048576
+        IS_LAVA=1
         ;;
     modbus)
-        BINARY="${PROJECT_DIR}/build/native/fuzzer_modbus_native"
+        if [[ "$SANITIZER" == "none" ]]; then
+            BINARY="${PROJECT_DIR}/build/native/fuzzer_modbus_native_noasan"
+        else
+            BINARY="${PROJECT_DIR}/build/native/fuzzer_modbus_native"
+        fi
         CORPUS="${PROJECT_DIR}/corpus/modbus_seeds"
         EXTRA_ARGS="@@"
+        DEFAULT_MAX_SIZE=256
         ;;
     uart)
-        BINARY="${PROJECT_DIR}/build/native/fuzzer_uart_native"
+        if [[ "$SANITIZER" == "none" ]]; then
+            BINARY="${PROJECT_DIR}/build/native/fuzzer_uart_native_noasan"
+        else
+            BINARY="${PROJECT_DIR}/build/native/fuzzer_uart_native"
+        fi
         CORPUS="${PROJECT_DIR}/corpus/uart_seeds"
         EXTRA_ARGS="@@"
+        DEFAULT_MAX_SIZE=640
         ;;
     *)
-        echo "[ERROR] Unknown target '$TARGET'."
-        echo "Supported targets: base64, md5sum, uniq, who, modbus, uart"
+        echo "[ERROR] Unknown target '$TARGET' (supported: base64, md5sum, uniq, who, modbus, uart)" >&2
         exit 1
         ;;
 esac
 
-# Pre-flight checks
-if [ ! -x "$BINARY" ]; then
-    echo "[ERROR] Binary not found or not executable: $BINARY"
-    echo "Build the targets first with 'make native' or 'make lava'."
+MAX_SIZE_BYTES="${MAX_SIZE_OVERRIDE:-$DEFAULT_MAX_SIZE}"
+
+# Resolve instrumented local AFLplusplus binary (ENV-4)
+AFL_FUZZ_BIN="${RESEARCH_DIR}/AFLplusplus/afl-fuzz"
+if [[ ! -x "$AFL_FUZZ_BIN" ]]; then
+    if command -v afl-fuzz >/dev/null 2>&1; then
+        AFL_FUZZ_BIN="$(command -v afl-fuzz)"
+        echo "[WARN] Local AFLplusplus/afl-fuzz missing; falling back to system $AFL_FUZZ_BIN (mutated counters may be 0)." >&2
+    else
+        echo "[ERROR] Neither ${RESEARCH_DIR}/AFLplusplus/afl-fuzz nor system afl-fuzz found." >&2
+        exit 1
+    fi
+fi
+
+# Pre-flight binary & corpus checks
+if [[ ! -x "$BINARY" ]]; then
+    echo "[ERROR] Target binary missing or not executable: $BINARY" >&2
+    echo "Build targets first with: make -C ${PROJECT_DIR} all" >&2
     exit 1
 fi
 
-if [ ! -d "$CORPUS" ]; then
-    echo "[ERROR] Seed corpus directory missing: $CORPUS"
+if [[ ! -d "$CORPUS" ]]; then
+    echo "[ERROR] Seed corpus directory missing: $CORPUS" >&2
     exit 1
+fi
+
+# ENV-10 preflight check: no initial seed exceeds TARGET max_size
+"$PYTHON_BIN" - <<'PY' "$CORPUS" "$MAX_SIZE_BYTES"
+import os, sys
+corpus_dir, limit = sys.argv[1], int(sys.argv[2])
+oversized = []
+for fn in sorted(os.listdir(corpus_dir)):
+    p = os.path.join(corpus_dir, fn)
+    if os.path.isfile(p) and os.path.getsize(p) > limit:
+        oversized.append((fn, os.path.getsize(p)))
+if oversized:
+    raise SystemExit(f"[ERROR] Initial seeds exceed max_size={limit}: {oversized}")
+PY
+
+# ENV-9 Host configuration check
+HOST_CHECK_JSON="$("${SCRIPT_DIR}/setup_host.sh" --check --json || true)"
+HOST_READY="$("$PYTHON_BIN" -c 'import json,sys; print("1" if json.loads(sys.argv[1]).get("host_ready") else "0")' "$HOST_CHECK_JSON")"
+if [[ "$HOST_READY" != "1" ]]; then
+    if [[ "$DEV_ALLOW_HOST_BYPASSES" == "1" ]]; then
+        echo "[WARN] Host check failed, continuing under --dev-allow-host-bypasses (non-formal dev mode)." >&2
+        export AFL_I_DONT_CARE_ABOUT_MISSING_CRASHES=1
+        export AFL_SKIP_CPUFREQ=1
+        export AFL_NO_AFFINITY=1
+    else
+        echo "[ERROR] Formal host check failed: $HOST_CHECK_JSON" >&2
+        echo "Run: sudo bash ${SCRIPT_DIR}/setup_host.sh --apply" >&2
+        echo "Or pass --dev-allow-host-bypasses for unprivileged smoke tests." >&2
+        exit 1
+    fi
+else
+    unset AFL_I_DONT_CARE_ABOUT_MISSING_CRASHES AFL_SKIP_CPUFREQ AFL_NO_AFFINITY || true
 fi
 
 MUTATOR_SO="${PROJECT_DIR}/c_mutator/libmutator.so"
-if [ ! -f "$MUTATOR_SO" ]; then
+if [[ "$MODE" != "stock_afl" && ! -f "$MUTATOR_SO" ]]; then
     echo "[INFO] Compiling custom mutator library..."
-    make -C "${PROJECT_DIR}/c_mutator"
+    make -C "${PROJECT_DIR}/c_mutator" all
 fi
 
 echo "============================================================================="
-echo " Adaptive Fuzzing Campaign: ${TARGET^^}"
+echo " Campaign: ${TARGET^^} | Mode: ${MODE} | Reward: ${REWARD_MODE} | Sanitizer: ${SANITIZER}"
 echo "============================================================================="
+echo " AFL++ Binary    : $AFL_FUZZ_BIN"
 echo " Target Binary   : $BINARY"
 echo " Seed Corpus     : $CORPUS"
+echo " Max Input Size  : ${MAX_SIZE_BYTES} bytes"
 echo " Duration        : ${DURATION}s ($(( DURATION / 3600 ))h $(( (DURATION % 3600) / 60 ))m)"
 echo " Output Directory: $OUT_DIR"
-echo " Mutator Library : $MUTATOR_SO"
+echo " Dev Host Bypass : $DEV_ALLOW_HOST_BYPASSES"
 echo "============================================================================="
 
-# Clean stale sockets
-rm -f "$AI_SOCK" "$DL_SOCK"
+mkdir -p "$OUT_DIR" "$CKPT_DIR" "$METRICS_DIR" "${PROJECT_DIR}/logs"
 
-# PID tracking for clean teardown
+# Clean stale IPC sockets & trace / SHM remnants before startup
+rm -f "$AI_SOCK" "$DL_SOCK" "$LAVA_SHM_FILE"
+rm -rf /dev/shm/afl_dl_traces/*
+mkdir -p /dev/shm/afl_dl_traces
+
 PPO_PID=""
 DL_PID=""
 
 cleanup() {
     echo ""
-    echo "[SHUTDOWN] Terminating adaptive learning daemons..."
-    if [ -n "$PPO_PID" ] && kill -0 "$PPO_PID" 2>/dev/null; then
+    echo "[SHUTDOWN] Cleaning up campaign resources..."
+    if [[ -n "$PPO_PID" ]] && kill -0 "$PPO_PID" 2>/dev/null; then
         kill -TERM "$PPO_PID" 2>/dev/null || true
         wait "$PPO_PID" 2>/dev/null || true
         echo "  [OK] PPO daemon stopped."
     fi
-    if [ -n "$DL_PID" ] && kill -0 "$DL_PID" 2>/dev/null; then
+    if [[ -n "$DL_PID" ]] && kill -0 "$DL_PID" 2>/dev/null; then
         kill -TERM "$DL_PID" 2>/dev/null || true
         wait "$DL_PID" 2>/dev/null || true
         echo "  [OK] DL daemon stopped."
     fi
-    rm -f "$AI_SOCK" "$DL_SOCK"
+    rm -f "$AI_SOCK" "$DL_SOCK" "$LAVA_SHM_FILE"
+    rm -rf /dev/shm/afl_dl_traces/*
     echo "[SHUTDOWN] Clean exit."
 }
-
 trap cleanup EXIT INT TERM
 
-# Prepare per-campaign directories before starting learning daemons (PPO-8 & PPO-11)
-mkdir -p "$CKPT_DIR" "$METRICS_DIR" "${PROJECT_DIR}/logs"
-
-PPO_EXTRA_ARGS=()
-if [ -n "${PPO_LOAD_CHECKPOINT:-}" ]; then
-    PPO_EXTRA_ARGS+=(--load-checkpoint "$PPO_LOAD_CHECKPOINT")
+# Export mutator & sanitizer configuration
+export MUTATOR_MAX_SIZE_BYTES="$MAX_SIZE_BYTES"
+export FUZZ_TARGET_NAME="$TARGET"
+export FUZZ_REWARD_MODE="$REWARD_MODE"
+export ASAN_OPTIONS="abort_on_error=1:symbolize=0:detect_leaks=0"
+if [[ ! -t 1 ]]; then
+    export AFL_NO_UI=1
 fi
 
-# 1. Start PPO Daemon (Background)
-echo "[1/4] Starting PPO Mutation Scheduler daemon..."
-python3 "${RESEARCH_DIR}/ppo_scheduler/ppo_daemon.py" \
-    --sock "$AI_SOCK" \
-    --save-checkpoint "${CKPT_DIR}/ppo_final.pt" \
-    --metrics-dir "${METRICS_DIR}" \
-    "${PPO_EXTRA_ARGS[@]}" \
-    > "${PROJECT_DIR}/logs/ppo_daemon_${TARGET}.log" 2>&1 &
-PPO_PID=$!
-
-# 2. Start DL Seed Optimizer Daemon (Background)
-echo "[2/4] Starting DL Seed Prioritization daemon..."
-python3 "${RESEARCH_DIR}/dl_seed_optimizer/dl_daemon.py" \
-    --sock "$DL_SOCK" \
-    > "${PROJECT_DIR}/logs/dl_daemon_${TARGET}.log" 2>&1 &
-DL_PID=$!
-
-# 3. Wait for IPC sockets to initialize
-echo "[3/4] Waiting for IPC bridge sockets..."
-MAX_WAIT=10
-WAITED=0
-while [ $WAITED -lt $MAX_WAIT ]; do
-    if [ -S "$AI_SOCK" ] && [ -S "$DL_SOCK" ]; then
-        break
+VALIDATED_BUGS_PATH=""
+if [[ "$IS_LAVA" == "1" ]]; then
+    VALIDATED_BUGS_PATH="${RESEARCH_DIR}/lava_corpus/LAVA-M/${TARGET}/validated_bugs"
+    if [[ -f "$VALIDATED_BUGS_PATH" ]]; then
+        export LAVA_VALIDATED_BUGS_FILE="$VALIDATED_BUGS_PATH"
     fi
-    sleep 0.5
-    WAITED=$(( WAITED + 1 ))
-done
-
-if [ ! -S "$AI_SOCK" ] || [ ! -S "$DL_SOCK" ]; then
-    echo "[ERROR] Daemons failed to bind sockets within ${MAX_WAIT}s."
-    echo "Check logs at ${PROJECT_DIR}/logs/ppo_daemon_${TARGET}.log and ${PROJECT_DIR}/logs/dl_daemon_${TARGET}.log"
-    exit 1
+    export LAVA_WITNESS_DIR="${OUT_DIR}/lava_bugs"
+    export LAVA_BUG_EVENTS_PATH="${METRICS_DIR}/bug_events.jsonl"
+    if [[ "$MODE" != "stock_afl" ]]; then
+        export LAVA_BUG_SHM_PATH="$LAVA_SHM_FILE"
+    else
+        unset LAVA_BUG_SHM_PATH || true
+    fi
+else
+    unset LAVA_VALIDATED_BUGS_FILE LAVA_WITNESS_DIR LAVA_BUG_EVENTS_PATH LAVA_BUG_SHM_PATH || true
 fi
-echo "  [OK] PPO daemon connected on $AI_SOCK (PID: $PPO_PID)"
-echo "  [OK] DL daemon connected on $DL_SOCK (PID: $DL_PID)"
 
-# 4. Configure AFL++ Environment
-export AFL_CUSTOM_MUTATOR_LIBRARY="$MUTATOR_SO"
-export AFL_CUSTOM_MUTATOR_ONLY=1
-export AFL_I_DONT_CARE_ABOUT_MISSING_CRASHES=1
-export AFL_SKIP_CPUFREQ=1
-export AFL_NO_AFFINITY=1
+# Start daemons only in adaptive mode
+if [[ "$MODE" == "adaptive" ]]; then
+    export AI_BRIDGE_SOCK="$AI_SOCK"
+    export DL_BRIDGE_SOCK="$DL_SOCK"
+    unset MUTATOR_DISABLE_IPC || true
 
-# Clear previous output directory if needed, or let AFL resume
-mkdir -p "$(dirname "$OUT_DIR")"
-mkdir -p "${PROJECT_DIR}/logs"
+    PPO_EXTRA_ARGS=()
+    if [[ -n "${PPO_LOAD_CHECKPOINT:-}" ]]; then
+        PPO_EXTRA_ARGS+=(--load-checkpoint "$PPO_LOAD_CHECKPOINT")
+    fi
+
+    echo "[1/4] Starting PPO Mutation Scheduler daemon..."
+    "$PYTHON_BIN" "${RESEARCH_DIR}/ppo_scheduler/ppo_daemon.py" \
+        --sock "$AI_SOCK" \
+        --reward-mode "$REWARD_MODE" \
+        --save-checkpoint "${CKPT_DIR}/ppo_final.pt" \
+        --metrics-dir "${METRICS_DIR}" \
+        "${PPO_EXTRA_ARGS[@]}" \
+        > "${PROJECT_DIR}/logs/ppo_daemon_${TARGET}_${RUN_ID}.log" 2>&1 &
+    PPO_PID=$!
+
+    echo "[2/4] Starting DL Seed Prioritization daemon..."
+    "$PYTHON_BIN" "${RESEARCH_DIR}/dl_seed_optimizer/dl_daemon.py" \
+        --sock "$DL_SOCK" \
+        --reward-mode "$REWARD_MODE" \
+        --checkpoint "${CKPT_DIR}/dl_final.pt" \
+        > "${PROJECT_DIR}/logs/dl_daemon_${TARGET}_${RUN_ID}.log" 2>&1 &
+    DL_PID=$!
+
+    echo "[3/4] Waiting for IPC bridge sockets..."
+    MAX_WAIT=20
+    WAITED=0
+    while [[ $WAITED -lt $MAX_WAIT ]]; do
+        if [[ -S "$AI_SOCK" ]] && [[ -S "$DL_SOCK" ]]; then
+            break
+        fi
+        sleep 0.5
+        WAITED=$(( WAITED + 1 ))
+    done
+    if [[ ! -S "$AI_SOCK" ]] || [[ ! -S "$DL_SOCK" ]]; then
+        echo "[ERROR] Daemons failed to bind sockets within $(( MAX_WAIT / 2 ))s." >&2
+        exit 1
+    fi
+    echo "  [OK] PPO daemon connected on $AI_SOCK (PID: $PPO_PID)"
+    echo "  [OK] DL daemon connected on $DL_SOCK (PID: $DL_PID)"
+
+    export AFL_CUSTOM_MUTATOR_LIBRARY="$MUTATOR_SO"
+    export AFL_CUSTOM_MUTATOR_ONLY=1
+elif [[ "$MODE" == "random" ]]; then
+    echo "[1/4] Mode 'random': disabling AI IPC; using 18-operator uniform random mutator."
+    export AFL_CUSTOM_MUTATOR_LIBRARY="$MUTATOR_SO"
+    export AFL_CUSTOM_MUTATOR_ONLY=1
+    export MUTATOR_DISABLE_IPC=1
+    unset AI_BRIDGE_SOCK DL_BRIDGE_SOCK || true
+else
+    echo "[1/4] Mode 'stock_afl': disabling custom mutator & AI daemons."
+    unset AFL_CUSTOM_MUTATOR_LIBRARY AFL_CUSTOM_MUTATOR_ONLY MUTATOR_DISABLE_IPC AI_BRIDGE_SOCK DL_BRIDGE_SOCK || true
+fi
+
+# Record campaign provenance manifest BEFORE fuzzing
+"$PYTHON_BIN" - <<'PY' \
+    "${OUT_DIR}/manifest.json" "$RUN_ID" "$TARGET" "$MODE" "$REWARD_MODE" "$SANITIZER" \
+    "$DURATION" "$AFL_FUZZ_BIN" "$BINARY" "$CORPUS" "$MAX_SIZE_BYTES" \
+    "$DEV_ALLOW_HOST_BYPASSES" "$HOST_CHECK_JSON" "$VALIDATED_BUGS_PATH"
+import json, sys, time
+(
+    path, run_id, target, mode, rmode, san, dur, afl_bin, tgt_bin, corpus,
+    max_sz, dev_bypass, host_json, val_bugs
+) = sys.argv[1:]
+manifest = {
+    "run_id": run_id,
+    "started_at_epoch": time.time(),
+    "target": target,
+    "mode": mode,
+    "reward_mode": rmode,
+    "sanitizer": san,
+    "duration_sec": int(dur),
+    "state_schema_version": 3,
+    "action_dim": 18,
+    "state_dim": 198,
+    "max_size_bytes": int(max_sz),
+    "afl_fuzz_bin": afl_bin,
+    "binary": tgt_bin,
+    "corpus": corpus,
+    "validated_bugs_file": val_bugs or None,
+    "dev_allow_host_bypasses": bool(int(dev_bypass)),
+    "host_check": json.loads(host_json) if host_json else {},
+}
+with open(path, "w", encoding="utf-8") as f:
+    json.dump(manifest, f, indent=2)
+PY
 
 echo "[4/4] Launching AFL++ campaign..."
-echo "Command: afl-fuzz -i '$CORPUS' -o '$OUT_DIR' -V '$DURATION' -- '$BINARY' $EXTRA_ARGS"
+echo "Command: $AFL_FUZZ_BIN -i '$CORPUS' -o '$OUT_DIR' -G '$MAX_SIZE_BYTES' -V '$DURATION' -- '$BINARY' $EXTRA_ARGS"
 echo "-----------------------------------------------------------------------------"
 
-# Run afl-fuzz
-afl-fuzz -i "$CORPUS" -o "$OUT_DIR" -V "$DURATION" -- "$BINARY" $EXTRA_ARGS
+set +e
+# shellcheck disable=SC2086
+"$AFL_FUZZ_BIN" -i "$CORPUS" -o "$OUT_DIR" -G "$MAX_SIZE_BYTES" -V "$DURATION" -- "$BINARY" $EXTRA_ARGS
+AFL_EXIT_CODE=$?
+set -e
+
+if [[ "$RUN_EVAL" == "1" ]]; then
+    echo "[EVAL] Running post-campaign evaluation..."
+    "$PYTHON_BIN" "${SCRIPT_DIR}/evaluate_campaign.py" \
+        --out-dir "$OUT_DIR" \
+        --target "$TARGET" \
+        --binary "$BINARY" || echo "[WARN] evaluate_campaign.py reported an error." >&2
+fi
 
 echo "============================================================================="
-echo " Campaign Completed: ${TARGET^^}"
+echo " Campaign Completed: ${TARGET^^} (mode=${MODE}, afl_rc=${AFL_EXIT_CODE})"
 echo " Results stored in: $OUT_DIR"
 echo "============================================================================="
+exit "$AFL_EXIT_CODE"

@@ -1,12 +1,13 @@
 /*
- * aggregator.c – Feedback Aggregator implementation (Schema v2 / DOC-1).
+ * aggregator.c – Feedback Aggregator implementation (Schema v3: ENV-2 + ENV-3 + ENV-4).
  *
  * Implements snapshot diffing, 128-bit bitmap projection, deferred reward
- * computation (R_{t-1}), and the enriched 64-D PPO state suffix:
- *   [0..15]  bounded operator usage EMA    (14 active + 2 reserved)
- *   [16..31] operator coverage-success EMA (14 active + 2 reserved)
- *   [32..47] last confirmed operator one-hot (14 active + 2 reserved)
- *   [48..63] real campaign & seed-local telemetry (15 metrics + 1 reserved)
+ * computation (supporting both crash_only and generalized_fault modes), and
+ * the 70-D PPO state suffix:
+ *   [0..17]  bounded operator usage EMA       (18 active operators)
+ *   [18..35] operator coverage-success EMA    (18 active operators)
+ *   [36..53] last confirmed operator one-hot  (18 active operators)
+ *   [54..69] real campaign & seed telemetry   (15 metrics + 1 reserved)
  */
 
 #include "aggregator.h"
@@ -18,7 +19,6 @@
 #  define M_E 2.71828182845904523536
 #endif
 
-/* Reward coefficients — must match ppo_scheduler/config.py */
 #define LAMBDA_CRASH   10.0f
 #define LAMBDA_NOVELTY  1.0f
 
@@ -36,23 +36,23 @@ static float clamp_signed_unit(float x)
     return x;
 }
 
-/* -------------------------------------------------------------------------
- * agg_init
- * ------------------------------------------------------------------------- */
 void agg_init(aggregator_t *agg)
 {
     if (!agg)
         return;
     memset(agg, 0, sizeof(aggregator_t));
+    agg->reward_mode = (uint8_t)AGG_REWARD_CRASH_ONLY;
 }
 
-/* -------------------------------------------------------------------------
- * agg_fold_bitmap
- *
- * Maps each set byte in trace_bits to a bit position in out_cov[16]:
- *   bit_idx  = index_of_byte % 128
- *   out_cov[bit_idx / 8] |= (1 << (bit_idx % 8))
- * ------------------------------------------------------------------------- */
+void agg_set_reward_mode(aggregator_t *agg, agg_reward_mode_t mode)
+{
+    if (!agg)
+        return;
+    agg->reward_mode = (mode == AGG_REWARD_GENERALIZED_FAULT)
+                       ? (uint8_t)AGG_REWARD_GENERALIZED_FAULT
+                       : (uint8_t)AGG_REWARD_CRASH_ONLY;
+}
+
 void agg_fold_bitmap(const uint8_t *trace_bits, size_t size,
                      uint8_t out_cov[16])
 {
@@ -68,15 +68,6 @@ void agg_fold_bitmap(const uint8_t *trace_bits, size_t size,
     }
 }
 
-/* -------------------------------------------------------------------------
- * agg_compute_reward
- *
- * Reward formula (Base paper Eq. 1):
- *   R = norm_cov + LAMBDA_CRASH*I_crash + LAMBDA_NOVELTY*I_novel
- *
- * Evaluates crash differences, entry change, and fuzzed seed ID BEFORE
- * overwriting stored baseline fields (REW-4 / PPO-3 / PPO-4).
- * ------------------------------------------------------------------------- */
 float agg_compute_reward(aggregator_t *agg, const afl_snapshot_t *snap)
 {
     if (!agg)
@@ -84,15 +75,16 @@ float agg_compute_reward(aggregator_t *agg, const afl_snapshot_t *snap)
 
     uint32_t delta_cov = 0;
 
-    /* REW-4: Evaluate state differences BEFORE updating stored baseline */
+    /* Evaluate crash, new-bug, entry change, and fuzzed seed ID BEFORE baseline update */
     uint8_t crash_occurred = (snap && snap->saved_crashes > agg->prev_crashes) ? 1u : 0u;
+    uint8_t bug_occurred   = (snap && snap->found_new_bug) ? 1u : 0u;
+    uint8_t fault_occurred = (crash_occurred || bug_occurred) ? 1u : 0u;
     uint8_t entry_changed  = (agg->total_execs > 0 && snap &&
                               snap->current_entry != agg->prev_entry) ? 1u : 0u;
     uint32_t fuzzed_entry  = (agg->total_execs == 0 && snap)
                              ? snap->current_entry
                              : agg->prev_entry;
 
-    /* REW-2 / PPO-4: Compare against cumulative campaign-wide global_bitmap */
     if (snap && snap->trace_bits) {
         uint64_t *global64    = (uint64_t *)agg->global_bitmap;
         const uint64_t *cur64 = (const uint64_t *)snap->trace_bits;
@@ -117,6 +109,8 @@ float agg_compute_reward(aggregator_t *agg, const afl_snapshot_t *snap)
     agg->global_edges_count += (uint64_t)delta_cov;
     agg->last_delta_cov      = delta_cov;
     agg->last_found_crash    = crash_occurred;
+    agg->last_found_new_bug  = bug_occurred;
+    agg->last_found_fault    = fault_occurred;
     agg->last_entry_changed  = entry_changed;
     agg->last_fuzzed_entry   = fuzzed_entry;
 
@@ -129,7 +123,6 @@ float agg_compute_reward(aggregator_t *agg, const afl_snapshot_t *snap)
     agg->cov_gain_ema = TELEM_COV_EMA_BETA * agg->cov_gain_ema
                         + (1.0f - TELEM_COV_EMA_BETA) * (delta_cov > 0 ? 1.0f : 0.0f);
 
-    /* Reset seed-local counters when AFL++ advances to a new queue entry (DOC-1 Step 8) */
     if (entry_changed) {
         agg->seed_execs       = 0;
         agg->seed_novel_execs = 0;
@@ -142,14 +135,17 @@ float agg_compute_reward(aggregator_t *agg, const afl_snapshot_t *snap)
     float norm_cov = (float)delta_cov;
 #endif
 
-    float i_crash  = crash_occurred ? 1.0f : 0.0f;
-    float i_novel  = (delta_cov > 0) ? 1.0f : 0.0f;
+    /* ENV-3 Step 6: Award at most one +10.0 fault bonus per execution.
+     * crash_only mode credits I_crash; generalized_fault credits I_crash || I_bug. */
+    float i_fault = (agg->reward_mode == (uint8_t)AGG_REWARD_GENERALIZED_FAULT)
+                    ? (fault_occurred ? 1.0f : 0.0f)
+                    : (crash_occurred ? 1.0f : 0.0f);
+    float i_novel = (delta_cov > 0) ? 1.0f : 0.0f;
 
     float reward = norm_cov
-                   + LAMBDA_CRASH   * i_crash
+                   + LAMBDA_CRASH   * i_fault
                    + LAMBDA_NOVELTY * i_novel;
 
-    /* Update baseline snapshot */
     if (snap && snap->trace_bits) {
         size_t copy_bytes = (snap->bitmap_size < AFL_BITMAP_BYTES)
                             ? snap->bitmap_size : AFL_BITMAP_BYTES;
@@ -164,55 +160,48 @@ float agg_compute_reward(aggregator_t *agg, const afl_snapshot_t *snap)
     return reward;
 }
 
-/* -------------------------------------------------------------------------
- * agg_update_history (DOC-1 Steps 3, 4, 5, 8)
- *
- * Attributes confirmed execution outcome to executed_op (< ACTIVE_OPERATORS):
- *   1. Usage EMA   [0..13]:  u[i] = beta * u[i] + (1 - beta) * I(i == op)
- *   2. Success EMA [16..29]: q[op] = beta_s * q[op] + (1 - beta_s) * I(delta_cov > 0)
- *   3. Last-op     [32..45]: cleared to 0.0, with 1.0 at [32 + op]
- *   Reserved entries (14..15, 30..31, 46..47) remain strictly 0.0f.
- * ------------------------------------------------------------------------- */
 void agg_update_history(aggregator_t *agg, uint16_t executed_op)
 {
     if (!agg || executed_op >= ACTIVE_OPERATORS)
         return;
 
-    /* 1. Bounded operator usage EMA across all 14 active operators */
+    /* 1. Bounded operator usage EMA across all 18 active operators [0..17] */
     for (uint16_t i = 0; i < ACTIVE_OPERATORS; i++) {
         float ind = (i == executed_op) ? 1.0f : 0.0f;
         agg->history[HIST_USAGE_OFFSET + i] =
             USAGE_EMA_BETA * agg->history[HIST_USAGE_OFFSET + i]
             + (1.0f - USAGE_EMA_BETA) * ind;
     }
-    agg->history[HIST_USAGE_OFFSET + 14] = 0.0f;
-    agg->history[HIST_USAGE_OFFSET + 15] = 0.0f;
 
-    /* 2. Per-operator coverage-success EMA (updated only for executed_op) */
+    /* 2. Per-operator coverage-success EMA [18..35] */
     float success = (agg->last_delta_cov > 0) ? 1.0f : 0.0f;
     agg->op_exec_counts[executed_op]++;
     if (agg->last_delta_cov > 0)
         agg->op_success_counts[executed_op]++;
+    if (agg->last_found_new_bug)
+        agg->op_bug_counts[executed_op]++;
 
     agg->history[HIST_SUCCESS_OFFSET + executed_op] =
         SUCCESS_EMA_BETA * agg->history[HIST_SUCCESS_OFFSET + executed_op]
         + (1.0f - SUCCESS_EMA_BETA) * success;
-    agg->history[HIST_SUCCESS_OFFSET + 14] = 0.0f;
-    agg->history[HIST_SUCCESS_OFFSET + 15] = 0.0f;
 
-    /* 3. Last confirmed executed operator one-hot encoding */
+    /* 3. Last confirmed executed operator one-hot encoding [36..53] */
     memset(&agg->history[HIST_LAST_OP_OFFSET], 0, OPERATOR_BLOCK_SLOTS * sizeof(float));
     agg->history[HIST_LAST_OP_OFFSET + executed_op] = 1.0f;
 
     agg->last_executed_op = executed_op;
     agg->has_completed_op = 1u;
 
-    /* Global & seed-local operator outcome counters */
+    /* Global & seed-local operator outcome counters (ENV-4 & ENV-3) */
     agg->completed_op_execs++;
     if (agg->last_delta_cov > 0)
         agg->novel_op_execs++;
     if (agg->last_found_crash)
         agg->crash_op_execs++;
+    if (agg->last_found_new_bug)
+        agg->new_bug_op_execs++;
+    if (agg->last_found_fault)
+        agg->fault_op_execs++;
 
     if (!agg->last_entry_changed) {
         agg->seed_execs++;
@@ -221,12 +210,6 @@ void agg_update_history(aggregator_t *agg, uint16_t executed_op)
     }
 }
 
-/* -------------------------------------------------------------------------
- * agg_update_telemetry (DOC-1 Step 6)
- *
- * Populates history[48..63] strictly from real campaign & seed measurements.
- * Unavailable metadata evaluates to 0.0f; slot 15 is explicitly reserved (0.0f).
- * ------------------------------------------------------------------------- */
 void agg_update_telemetry(aggregator_t *agg, const afl_snapshot_t *snap,
                           float deferred_reward)
 {
@@ -244,12 +227,16 @@ void agg_update_telemetry(aggregator_t *agg, const afl_snapshot_t *snap,
                            ? (float)agg->completed_op_execs
                            : (agg->total_execs > 0 ? (float)agg->total_execs : 1.0f);
 
+    uint64_t fault_steps = (agg->reward_mode == (uint8_t)AGG_REWARD_GENERALIZED_FAULT)
+                           ? agg->fault_op_execs
+                           : agg->crash_op_execs;
+
     t[LIVE_TELEM_COV_DENSITY]       = clamp_unit((float)agg->global_edges_count / total_bits_cap);
     t[LIVE_TELEM_RECENT_COV_GAIN]   = clamp_unit((float)agg->last_delta_cov / 64.0f);
     t[LIVE_TELEM_COV_GAIN_EMA]      = clamp_unit(agg->cov_gain_ema);
     t[LIVE_TELEM_NOVELTY_RATE]      = clamp_unit((float)agg->novel_op_execs / op_denom);
     t[LIVE_TELEM_CRASH_COUNT_NORM]  = clamp_unit((float)(snap ? snap->saved_crashes : agg->prev_crashes) / 20.0f);
-    t[LIVE_TELEM_CRASH_RATE]        = clamp_unit((float)agg->crash_op_execs / op_denom);
+    t[LIVE_TELEM_CRASH_RATE]        = clamp_unit((float)fault_steps / op_denom);
     t[LIVE_TELEM_RECENT_REWARD]     = clamp_signed_unit(deferred_reward / 20.0f);
     t[LIVE_TELEM_EXECS_SINCE_COV]   = clamp_unit((float)agg->execs_since_cov / 1000.0f);
     t[LIVE_TELEM_SEED_EXEC_PROG]    = clamp_unit((float)agg->seed_execs / 512.0f);
@@ -268,11 +255,6 @@ void agg_update_telemetry(aggregator_t *agg, const afl_snapshot_t *snap,
     t[LIVE_TELEM_RESERVED] = 0.0f;
 }
 
-/* -------------------------------------------------------------------------
- * agg_build_mut_request (DOC-1 Step 7 & PPO-9 Step 5)
- *
- * Assembles a 283-byte struct mut_request_msg ready to be sent over the socket.
- * ------------------------------------------------------------------------- */
 void agg_build_mut_request(aggregator_t *agg, const afl_snapshot_t *snap,
                             float deferred_reward,
                             struct mut_request_msg *out_msg)
@@ -280,7 +262,6 @@ void agg_build_mut_request(aggregator_t *agg, const afl_snapshot_t *snap,
     if (!agg || !out_msg)
         return;
 
-    /* Refresh real campaign telemetry block [48..63] before serialization */
     agg_update_telemetry(agg, snap, deferred_reward);
 
     out_msg->type              = MSG_MUT_REQ;
@@ -290,15 +271,14 @@ void agg_build_mut_request(aggregator_t *agg, const afl_snapshot_t *snap,
                                  ? 1u : 0u;
     out_msg->delta_edges       = agg->last_delta_cov;
     out_msg->found_crash       = agg->last_found_crash;
+    out_msg->found_new_bug     = agg->last_found_new_bug;
 
-    /* Pack 128-bit folded coverage into coverage_vec[16] */
     if (snap && snap->trace_bits)
         agg_fold_bitmap(snap->trace_bits, snap->bitmap_size,
                         out_msg->coverage_vec);
     else
         memset(out_msg->coverage_vec, 0, sizeof(out_msg->coverage_vec));
 
-    /* Copy 64-D structured history + telemetry blocks verbatim into history_vec */
     memcpy(out_msg->history_vec, agg->history,
            HISTORY_DIM * sizeof(float));
 }

@@ -73,8 +73,11 @@ int main(int argc, char **argv)
     mut_req.deferred_reward = 12.345f;
     memset(mut_req.history_vec, 0, sizeof(mut_req.history_vec));
     mut_req.history_vec[0] = 0.5f;  /* usage slot */
-    mut_req.history_vec[32] = 1.0f; /* valid one-hot last operator */
+    mut_req.history_vec[36] = 1.0f; /* valid one-hot last operator (offset 36 in schema v3) */
     mut_req.queue_cur_changed = 1;
+    mut_req.delta_edges = 3;
+    mut_req.found_crash = 0;
+    mut_req.found_new_bug = 1;
 
     struct mut_response_msg mut_resp;
     memset(&mut_resp, 0, sizeof(mut_resp));
@@ -85,7 +88,7 @@ int main(int argc, char **argv)
     int recv_ok = ipc_client_recv_mut_resp(client, &mut_resp);
     assert(recv_ok == 1);
     assert(mut_resp.type == MSG_MUT_RESP);
-    assert(mut_resp.action < 14);
+    assert(mut_resp.action < 18);
     printf("[PASS] MSG_MUT_REQ round-trip passed (op=%d).\n", mut_resp.action);
 
     /* 3. Single MSG_SEED_QUERY / MSG_SEED_VERD functional test */

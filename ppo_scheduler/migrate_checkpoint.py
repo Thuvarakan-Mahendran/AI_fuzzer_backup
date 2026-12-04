@@ -27,7 +27,12 @@ from ppo_scheduler.agent import (
     VALID_ENVIRONMENTS,
     _validate_and_decode_normalizer,
 )
-from ppo_scheduler.config import PPO_STATE_SCHEMA_VERSION
+from ppo_scheduler.config import (
+    DEFAULT_ACTION_DIM,
+    DEFAULT_STATE_DIM,
+    PPO_STATE_SCHEMA_VERSION,
+    PPOConfig,
+)
 from ppo_scheduler.state_preprocessor import StatePreprocessor
 
 
@@ -67,10 +72,24 @@ def migrate_legacy_checkpoint(
     if not isinstance(norm_raw, dict):
         raise ValueError("Legacy checkpoint missing 'normalizer' dict.")
 
+    state_dim_val = int(legacy["state_dim"])
+    action_dim_val = int(legacy["action_dim"])
+    if state_dim_val != DEFAULT_STATE_DIM or action_dim_val != DEFAULT_ACTION_DIM:
+        raise ValueError(
+            f"Incompatible checkpoint dimensions ({state_dim_val}-D / {action_dim_val} actions): "
+            f"Schema v{PPO_STATE_SCHEMA_VERSION} requires {DEFAULT_STATE_DIM}-D / "
+            f"{DEFAULT_ACTION_DIM} actions; pre-ENV-2 192-D/14-action checkpoints must be retrained."
+        )
+
     mean_arr = np.asarray(norm_raw["mean"], dtype=np.float64).copy()
     m2_arr   = np.asarray(norm_raw["M2"],   dtype=np.float64).copy()
     n_val    = int(norm_raw["n"].item() if isinstance(norm_raw["n"], np.generic) else norm_raw["n"])
     dim_val  = int(norm_raw["dim"].item() if isinstance(norm_raw["dim"], np.generic) else norm_raw["dim"])
+    if dim_val != StatePreprocessor.CONTINUOUS_DIM:
+        raise ValueError(
+            f"Incompatible normalizer dim={dim_val}; Schema v{PPO_STATE_SCHEMA_VERSION} "
+            f"requires dim={StatePreprocessor.CONTINUOUS_DIM}."
+        )
 
     encoded_norm = {
         "n":    n_val,
@@ -83,13 +102,17 @@ def migrate_legacy_checkpoint(
     ppo_epochs_cfg = int(legacy.get("config", {}).get("PPO_EPOCHS", 10))
     global_ep = int(legacy.get("global_epoch", step_val * ppo_epochs_cfg))
 
+    clean_cfg = _sanitize_primitives(legacy.get("config", {}))
+    clean_cfg["STATE_SCHEMA_VERSION"] = int(state_schema_version)
+
     migrated = {
         "checkpoint_version":   CHECKPOINT_VERSION,
         "version":              CHECKPOINT_VERSION,
         "state_schema_version": int(state_schema_version),
         "environment":          str(environment),
-        "state_dim":            int(legacy["state_dim"]),
-        "action_dim":           int(legacy["action_dim"]),
+        "reward_mode":          str(legacy.get("reward_mode", PPOConfig.REWARD_MODE)),
+        "state_dim":            state_dim_val,
+        "action_dim":           action_dim_val,
         "step":                 step_val,
         "policy_version":       step_val,
         "global_epoch":         global_ep,
@@ -98,7 +121,7 @@ def migrate_legacy_checkpoint(
         "actor_opt":            legacy["actor_opt"],
         "critic_opt":           legacy["critic_opt"],
         "normalizer":           encoded_norm,
-        "config":               _sanitize_primitives(legacy.get("config", {})),
+        "config":               clean_cfg,
     }
 
     os.makedirs(os.path.dirname(abs_out), exist_ok=True)

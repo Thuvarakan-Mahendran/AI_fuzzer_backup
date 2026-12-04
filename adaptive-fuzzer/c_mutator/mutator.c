@@ -1,89 +1,399 @@
 /*
- * mutator.c – AFL++ Custom Mutator entry points with decoupled IPC integration.
+ * mutator.c – AFL++ Custom Mutator entry points (ENV-2, ENV-3, ENV-10).
  *
- * Implements the four AFL++ custom mutator hooks:
- *   afl_custom_init()       – allocate state, initialize IPC client
- *   afl_custom_queue_get()  – seed prioritization via MSG_SEED_QUERY
- *   afl_custom_fuzz()       – PPO-scheduled mutation via MSG_MUT_REQ
- *   afl_custom_deinit()     – cleanup
- *
- * All POSIX socket logic has been completely decoupled into the
- * socket_client API (from ipc_bridge).
- *
- * Resilience policy:
- *   If the socket client is disconnected or experiences a timeout/error,
- *   the mutator immediately falls back to a random operator from the local pool.
+ * Implements:
+ *   - ENV-10: Validated dynamic per-target buffer sizing (1 MiB default,
+ *             strict strtoull parsing, zero silent truncation, clean oversized
+ *             seed skipping before PPO/DL attribution).
+ *   - ENV-3 : Shared-memory LAVA-M bug-event harvesting, oracle validation,
+ *             first-sighting witness file retention, bug_events.jsonl logging,
+ *             and configurable crash_only vs generalized_fault rewards.
+ *   - ENV-2 : 18-operator dispatch and Schema v3 308-byte MSG_MUT_REQ / 15-byte
+ *             MSG_DL_REWARD IPC integration.
  */
 
 #include "mutator.h"
 
+#include <ctype.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <limits.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <stdio.h>
+#include <time.h>
+#include <unistd.h>
+#include <sys/mman.h>
 #include <sys/stat.h>
 
 /* -------------------------------------------------------------------------
- * Internal helpers
+ * Monotonic clock & bitset helpers
  * ------------------------------------------------------------------------- */
 
+static double monotonic_now_sec(void)
+{
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0)
+        return 0.0;
+    return (double)ts.tv_sec + (double)ts.tv_nsec * 1e-9;
+}
+
+static inline int bitset_test(const uint8_t *bits, uint32_t id)
+{
+    if (!bits || id >= LAVA_MAX_BUG_ID)
+        return 0;
+    return (bits[id >> 3] & (uint8_t)(1u << (id & 7u))) != 0;
+}
+
+static inline void bitset_set(uint8_t *bits, uint32_t id)
+{
+    if (!bits || id >= LAVA_MAX_BUG_ID)
+        return;
+    bits[id >> 3] |= (uint8_t)(1u << (id & 7u));
+}
+
+static int mkdir_if_missing(const char *dir_path)
+{
+    if (!dir_path || !dir_path[0])
+        return 0;
+    struct stat st;
+    if (stat(dir_path, &st) == 0 && S_ISDIR(st.st_mode))
+        return 1;
+    if (mkdir(dir_path, 0755) == 0 || errno == EEXIST)
+        return 1;
+    return 0;
+}
+
+/* -------------------------------------------------------------------------
+ * ENV-10 Step 2: Strict size parser
+ * ------------------------------------------------------------------------- */
+
+int mutator_parse_max_size_str(const char *val, size_t *out_size)
+{
+    if (!out_size)
+        return 0;
+
+    if (!val) {
+        *out_size = MUTATOR_DEFAULT_MAX_SIZE;
+        return 1;
+    }
+
+    /* Reject empty or leading whitespace / sign characters */
+    if (val[0] == '\0' || isspace((unsigned char)val[0]) ||
+        val[0] == '-' || val[0] == '+') {
+        return 0;
+    }
+
+    for (const char *p = val; *p != '\0'; p++) {
+        if (!isdigit((unsigned char)*p))
+            return 0;
+    }
+
+    errno = 0;
+    char *endptr = NULL;
+    unsigned long long parsed = strtoull(val, &endptr, 10);
+    if (errno == ERANGE || endptr == val || (endptr && *endptr != '\0'))
+        return 0;
+
+    if (parsed == 0ULL || parsed > (unsigned long long)MUTATOR_MAX_ALLOWED_SIZE ||
+        parsed > (unsigned long long)SIZE_MAX) {
+        return 0;
+    }
+
+    *out_size = (size_t)parsed;
+    return 1;
+}
+
+/* -------------------------------------------------------------------------
+ * ENV-3: Shared-memory channel, oracle loader & witness retention
+ * ------------------------------------------------------------------------- */
+
+static int init_lava_bug_channel(mutator_state_t *state)
+{
+    state->lava_shm_fd = -1;
+    state->lava_shm    = NULL;
+
+    const char *shm_path = getenv(LAVA_BUG_SHM_ENV);
+    if (!shm_path || !shm_path[0])
+        return 1; /* Not enabled (e.g., Modbus / UART campaign) */
+
+    strncpy(state->lava_shm_path, shm_path, sizeof(state->lava_shm_path) - 1);
+
+    int fd = open(shm_path, O_CREAT | O_RDWR, 0600);
+    if (fd < 0) {
+        perror("[mutator] open LAVA_BUG_SHM_PATH failed");
+        return 0;
+    }
+
+    if (ftruncate(fd, (off_t)sizeof(lava_bug_shm_t)) != 0) {
+        perror("[mutator] ftruncate LAVA_BUG_SHM_PATH failed");
+        close(fd);
+        return 0;
+    }
+
+    void *addr = mmap(NULL, sizeof(lava_bug_shm_t),
+                      PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    if (addr == MAP_FAILED) {
+        perror("[mutator] mmap LAVA_BUG_SHM_PATH failed");
+        close(fd);
+        return 0;
+    }
+
+    state->lava_shm_fd = fd;
+    state->lava_shm    = (lava_bug_shm_t *)addr;
+    memset(state->lava_shm, 0, sizeof(lava_bug_shm_t));
+    state->lava_shm->magic   = LAVA_BUG_SHM_MAGIC;
+    state->lava_shm->version = LAVA_BUG_SHM_VERSION;
+
+    state->seen_bug_bits = (uint8_t *)calloc(1, LAVA_BITSET_BYTES);
+    if (!state->seen_bug_bits)
+        return 0;
+
+    const char *oracle_path = getenv("LAVA_VALIDATED_BUGS_FILE");
+    if (oracle_path && oracle_path[0]) {
+        FILE *fp = fopen(oracle_path, "r");
+        if (!fp) {
+            fprintf(stderr, "[mutator] ERROR: cannot open LAVA_VALIDATED_BUGS_FILE=%s\n",
+                    oracle_path);
+            return 0;
+        }
+        state->valid_bug_bits = (uint8_t *)calloc(1, LAVA_BITSET_BYTES);
+        if (!state->valid_bug_bits) {
+            fclose(fp);
+            return 0;
+        }
+        char line[128];
+        uint32_t loaded = 0;
+        while (fgets(line, sizeof(line), fp) != NULL) {
+            char *end = NULL;
+            unsigned long id = strtoul(line, &end, 10);
+            if (end != line && id < LAVA_MAX_BUG_ID) {
+                bitset_set(state->valid_bug_bits, (uint32_t)id);
+                loaded++;
+            }
+        }
+        fclose(fp);
+        state->has_oracle_file = 1u;
+        fprintf(stderr, "[mutator] loaded %u validated bug IDs from %s\n",
+                loaded, oracle_path);
+    }
+
+    const char *wit_dir = getenv("LAVA_WITNESS_DIR");
+    if (wit_dir && wit_dir[0]) {
+        strncpy(state->witness_dir, wit_dir, sizeof(state->witness_dir) - 1);
+        mkdir_if_missing(state->witness_dir);
+    }
+
+    const char *events_path = getenv("LAVA_BUG_EVENTS_PATH");
+    if (events_path && events_path[0]) {
+        state->bug_events_fp = fopen(events_path, "a");
+        if (state->bug_events_fp)
+            setvbuf(state->bug_events_fp, NULL, _IOLBF, 0);
+    }
+
+    return 1;
+}
+
+static void reset_lava_shm_for_exec(mutator_state_t *state)
+{
+    if (!state || !state->lava_shm)
+        return;
+    __atomic_store_n(&state->lava_shm->count, 0U, __ATOMIC_RELEASE);
+    __atomic_store_n(&state->lava_shm->overflow, 0U, __ATOMIC_RELEASE);
+    __atomic_fetch_add(&state->lava_shm->exec_seq, 1ULL, __ATOMIC_ACQ_REL);
+}
+
+static int write_witness_file(const char *dir, uint32_t bug_id,
+                              const uint8_t *buf, size_t len,
+                              char *out_path, size_t out_path_sz)
+{
+    if (!dir || !dir[0] || !buf || len == 0) {
+        if (out_path && out_path_sz > 0)
+            out_path[0] = '\0';
+        return 0;
+    }
+
+    char tmp_path[512];
+    char final_path[512];
+    snprintf(tmp_path, sizeof(tmp_path), "%s/.bug_%u.bin.tmp", dir, bug_id);
+    snprintf(final_path, sizeof(final_path), "%s/bug_%u.bin", dir, bug_id);
+
+    int fd = open(tmp_path, O_CREAT | O_TRUNC | O_WRONLY, 0644);
+    if (fd < 0)
+        return 0;
+
+    size_t written = 0;
+    while (written < len) {
+        ssize_t w = write(fd, buf + written, len - written);
+        if (w <= 0) {
+            close(fd);
+            unlink(tmp_path);
+            return 0;
+        }
+        written += (size_t)w;
+    }
+    close(fd);
+
+    if (rename(tmp_path, final_path) != 0) {
+        unlink(tmp_path);
+        return 0;
+    }
+
+    if (out_path && out_path_sz > 0) {
+        strncpy(out_path, final_path, out_path_sz - 1);
+        out_path[out_path_sz - 1] = '\0';
+    }
+    return 1;
+}
+
 /**
- * fallback_action – Pick one random action when the daemon is unavailable.
+ * harvest_pending_lava_bugs – Inspect shared-memory bug events produced by the
+ *                             immediately preceding mutated execution (ENV-3).
+ *
+ * Returns 1 if at least one newly discovered validated bug ID was triggered
+ * during that execution, else 0.
  */
+static uint8_t harvest_pending_lava_bugs(mutator_state_t *state,
+                                         uint8_t saved_crash,
+                                         uint32_t seed_id,
+                                         uint64_t exec_id)
+{
+    if (!state || !state->lava_shm || !state->seen_bug_bits)
+        return 0u;
+
+    uint32_t cnt = __atomic_load_n(&state->lava_shm->count, __ATOMIC_ACQUIRE);
+    uint8_t overflow = __atomic_load_n(&state->lava_shm->overflow, __ATOMIC_ACQUIRE);
+    if (cnt == 0U)
+        return 0u;
+    if (cnt > LAVA_BUG_MAX_PER_EXEC)
+        cnt = LAVA_BUG_MAX_PER_EXEC;
+
+    uint8_t found_new_validated = 0u;
+    double elapsed = monotonic_now_sec() - state->start_monotonic_s;
+    if (elapsed < 0.0)
+        elapsed = 0.0;
+
+    for (uint32_t i = 0; i < cnt; i++) {
+        uint32_t bug_id = state->lava_shm->bug_ids[i];
+        int is_validated = state->has_oracle_file
+                           ? bitset_test(state->valid_bug_bits, bug_id)
+                           : (bug_id < LAVA_MAX_BUG_ID ? 1 : 0);
+
+        int already_seen = (bug_id < LAVA_MAX_BUG_ID)
+                           ? bitset_test(state->seen_bug_bits, bug_id)
+                           : 1;
+
+        if (!already_seen && bug_id < LAVA_MAX_BUG_ID) {
+            bitset_set(state->seen_bug_bits, bug_id);
+            char witness_path[512];
+            witness_path[0] = '\0';
+
+            write_witness_file(state->witness_dir, bug_id,
+                               state->out_buf, state->last_mutated_len,
+                               witness_path, sizeof(witness_path));
+
+            if (is_validated) {
+                found_new_validated = 1u;
+                state->unique_valid_bugs++;
+            } else {
+                state->unique_unvalid_bugs++;
+            }
+
+            if (state->bug_events_fp) {
+                fprintf(state->bug_events_fp,
+                        "{\"target\":\"%s\",\"bug_id\":%u,\"validated\":%s,"
+                        "\"is_new_bug\":true,\"exec_id\":%llu,\"seed_id\":%u,"
+                        "\"action_id\":%u,\"op_name\":\"%s\","
+                        "\"elapsed_sec\":%.6f,\"saved_crash\":%u,"
+                        "\"shm_overflow\":%u,\"input_len\":%zu,"
+                        "\"witness_path\":\"%s\"}\n",
+                        state->target_name,
+                        bug_id,
+                        is_validated ? "true" : "false",
+                        (unsigned long long)exec_id,
+                        seed_id,
+                        (unsigned)state->last_action,
+                        mutator_op_name(state->last_action),
+                        elapsed,
+                        (unsigned)saved_crash,
+                        (unsigned)overflow,
+                        state->last_mutated_len,
+                        witness_path);
+            }
+        }
+    }
+
+    __atomic_store_n(&state->lava_shm->count, 0U, __ATOMIC_RELEASE);
+    __atomic_store_n(&state->lava_shm->overflow, 0U, __ATOMIC_RELEASE);
+    return found_new_validated;
+}
+
+/* -------------------------------------------------------------------------
+ * Internal scheduling & feedback helpers
+ * ------------------------------------------------------------------------- */
+
 static uint16_t fallback_action(void)
 {
     return (uint16_t)((unsigned)rand() % TOTAL_OPERATORS);
 }
 
-/**
- * select_next_action – Send MSG_MUT_REQ to PPO agent with 1:1 deferred reward
- *                      and state, receive exactly one scheduled operator action.
- */
 static uint16_t select_next_action(mutator_state_t *state)
 {
-    /* Build the current AFL++ snapshot from immediate preceding execution */
-    afl_snapshot_t snap = {
-        .trace_bits       = state->afl->fsrv.trace_bits,
-        .bitmap_size      = state->afl->fsrv.map_size
-                            ? (size_t)state->afl->fsrv.map_size
-                            : AFL_BITMAP_BYTES,
-        .saved_crashes    = state->afl->saved_crashes,
-        .saved_hangs      = state->afl->saved_hangs,
-        .current_entry    = state->afl->current_entry,
-        .queued_items     = state->afl->queued_items,
-        .cycles_wo_finds  = state->afl->cycles_wo_finds,
-        .cur_seed_len     = state->afl->queue_cur ? state->afl->queue_cur->len : 0u,
-        .cur_seed_exec_us = state->afl->queue_cur ? state->afl->queue_cur->exec_us : 0ULL,
-    };
+    afl_snapshot_t snap;
+    memset(&snap, 0, sizeof(snap));
+
+    if (state->afl) {
+        snap.trace_bits       = state->afl->fsrv.trace_bits;
+        snap.bitmap_size      = state->afl->fsrv.map_size
+                                ? (size_t)state->afl->fsrv.map_size
+                                : AFL_BITMAP_BYTES;
+        snap.saved_crashes    = state->afl->saved_crashes;
+        snap.saved_hangs      = state->afl->saved_hangs;
+        snap.current_entry    = state->afl->current_entry;
+        snap.queued_items     = state->afl->queued_items;
+        snap.cycles_wo_finds  = state->afl->cycles_wo_finds;
+        snap.cur_seed_len     = state->afl->queue_cur ? state->afl->queue_cur->len : 0u;
+        snap.cur_seed_exec_us = state->afl->queue_cur ? state->afl->queue_cur->exec_us : 0ULL;
+    }
+
+    /* Harvest shared-memory LAVA bug activations for the completed pending execution */
+    if (state->has_pending_action) {
+        uint8_t crash_now = (snap.saved_crashes > state->agg.prev_crashes) ? 1u : 0u;
+        uint32_t prev_seed = (state->agg.total_execs == 0)
+                             ? snap.current_entry
+                             : state->agg.prev_entry;
+        snap.found_new_bug = harvest_pending_lava_bugs(
+            state, crash_now, prev_seed, state->agg.total_execs + 1ULL
+        );
+    }
 
     /* Compute deferred reward from previous single execution */
     float r_deferred = agg_compute_reward(&state->agg, &snap);
 
-    /* DOC-1 Step 8: Attribute completed execution feedback to the actual
-     * preceding operator BEFORE building the next observation (and skip
-     * attribution on step 0 where snap reflects only the dry-run seed). */
+    /* Attribute completed execution feedback to preceding operator */
     if (state->has_pending_action) {
         agg_update_history(&state->agg, state->last_action);
     }
 
-    /* Send real-time reward feedback to DL daemon if connected */
-    if (state->dl_ipc && ipc_client_is_connected(state->dl_ipc)) {
+    /* Send real-time reward feedback to DL daemon if connected (only after >= 1 real op) */
+    if (state->has_pending_action && state->dl_ipc && ipc_client_is_connected(state->dl_ipc)) {
         struct dl_reward_msg dl_rew;
         memset(&dl_rew, 0, sizeof(dl_rew));
-        dl_rew.type        = MSG_DL_REWARD;
-        dl_rew.seed_id     = state->agg.last_fuzzed_entry;
-        dl_rew.delta_edges = state->agg.last_delta_cov;
-        dl_rew.found_crash = state->agg.last_found_crash;
-        dl_rew.total_execs = (uint32_t)state->agg.total_execs;
+        dl_rew.type          = MSG_DL_REWARD;
+        dl_rew.seed_id       = state->agg.last_fuzzed_entry;
+        dl_rew.delta_edges   = state->agg.last_delta_cov;
+        dl_rew.found_crash   = state->agg.last_found_crash;
+        dl_rew.found_new_bug = state->agg.last_found_new_bug;
+        dl_rew.total_execs   = (uint32_t)state->agg.total_execs;
         ipc_client_send_dl_reward(state->dl_ipc, &dl_rew);
     }
 
-    /* Assemble the request message (refreshes telemetry [48..63] internally) */
+    /* Assemble 308-byte Schema v3 request message */
     struct mut_request_msg req;
     memset(&req, 0, sizeof(req));
     agg_build_mut_request(&state->agg, &snap, r_deferred, &req);
 
-    /* Attempt synchronous IPC round-trip (blocks cleanly during PPO rollout updates) */
-    if (ipc_client_is_connected(state->ipc)) {
+    if (state->ipc && ipc_client_is_connected(state->ipc)) {
         struct mut_response_msg resp;
         memset(&resp, 0, sizeof(resp));
 
@@ -95,7 +405,6 @@ static uint16_t select_next_action(mutator_state_t *state)
         }
     }
 
-    /* Fallback: single random operator */
     return fallback_action();
 }
 
@@ -103,14 +412,26 @@ static uint16_t select_next_action(mutator_state_t *state)
  * AFL++ Custom Mutator hooks
  * ------------------------------------------------------------------------- */
 
-/**
- * afl_custom_init – Allocate and initialise the mutator.
- *
- * Called once when AFL++ loads libmutator.so.
- */
 mutator_state_t *afl_custom_init(afl_state_t *afl, unsigned int seed)
 {
     srand(seed);
+
+    /* ENV-10 Step 2: Parse and validate configured buffer limit */
+    const char *size_env = getenv("MUTATOR_MAX_SIZE_BYTES");
+    const char *size_env_name = "MUTATOR_MAX_SIZE_BYTES";
+    if (!size_env) {
+        size_env = getenv("AFL_CUSTOM_MUTATOR_MAX_SIZE");
+        size_env_name = "AFL_CUSTOM_MUTATOR_MAX_SIZE";
+    }
+
+    size_t configured_limit = MUTATOR_DEFAULT_MAX_SIZE;
+    if (!mutator_parse_max_size_str(size_env, &configured_limit)) {
+        fprintf(stderr,
+                "[mutator] ERROR: invalid %s='%s' (must be integer in [1, %lu])\n",
+                size_env_name, size_env ? size_env : "",
+                (unsigned long)MUTATOR_MAX_ALLOWED_SIZE);
+        return NULL;
+    }
 
     mutator_state_t *state = (mutator_state_t *)calloc(1, sizeof(mutator_state_t));
     if (!state) {
@@ -118,9 +439,18 @@ mutator_state_t *afl_custom_init(afl_state_t *afl, unsigned int seed)
         return NULL;
     }
 
-    state->afl      = afl;
-    state->max_size = MUTATOR_MAX_SIZE;
-    state->out_buf  = (uint8_t *)malloc(state->max_size);
+    state->afl                = afl;
+    state->configured_limit   = configured_limit;
+    state->allocated_capacity = configured_limit;
+    state->max_size           = configured_limit;
+    state->lava_shm_fd        = -1;
+    state->start_monotonic_s  = monotonic_now_sec();
+
+    const char *tgt_env = getenv("FUZZ_TARGET_NAME");
+    strncpy(state->target_name, (tgt_env && tgt_env[0]) ? tgt_env : "unknown",
+            sizeof(state->target_name) - 1);
+
+    state->out_buf = (uint8_t *)malloc(state->allocated_capacity);
     if (!state->out_buf) {
         perror("[mutator] malloc out_buf failed");
         free(state);
@@ -129,58 +459,71 @@ mutator_state_t *afl_custom_init(afl_state_t *afl, unsigned int seed)
 
     agg_init(&state->agg);
 
-    /* Initialize trace collector */
+    /* ENV-3 Step 6: Configure reward mode (crash_only default vs generalized_fault) */
+    const char *rmode_env = getenv("FUZZ_REWARD_MODE");
+    if (rmode_env && strcmp(rmode_env, "generalized_fault") == 0) {
+        agg_set_reward_mode(&state->agg, AGG_REWARD_GENERALIZED_FAULT);
+    } else if (rmode_env && rmode_env[0] && strcmp(rmode_env, "crash_only") != 0) {
+        fprintf(stderr,
+                "[mutator] ERROR: unsupported FUZZ_REWARD_MODE='%s' "
+                "(expected 'crash_only' or 'generalized_fault')\n",
+                rmode_env);
+        free(state->out_buf);
+        free(state);
+        return NULL;
+    }
+
+    if (!init_lava_bug_channel(state)) {
+        afl_custom_deinit(state);
+        return NULL;
+    }
+
     trace_collector_init();
     trace_begin(&state->trace_buf, 0);
 
-    /* Initialize decoupled IPC client for synchronous PPO (default 10s timeout) */
-    uint32_t ppo_timeout_ms = PPO_IPC_TIMEOUT_MS;
-    const char *timeout_env = getenv("AFL_PPO_TIMEOUT_MS");
-    if (timeout_env) {
-        unsigned long parsed = strtoul(timeout_env, NULL, 10);
-        if (parsed > 0 && parsed <= 600000UL) {
-            ppo_timeout_ms = (uint32_t)parsed;
+    /* Skip socket connection in unit tests when MUTATOR_DISABLE_IPC=1 */
+    const char *disable_ipc = getenv("MUTATOR_DISABLE_IPC");
+    if (!disable_ipc || strcmp(disable_ipc, "1") != 0) {
+        uint32_t ppo_timeout_ms = PPO_IPC_TIMEOUT_MS;
+        const char *timeout_env = getenv("PPO_IPC_TIMEOUT_MS");
+        if (!timeout_env)
+            timeout_env = getenv("AFL_PPO_TIMEOUT_MS");
+        if (timeout_env) {
+            unsigned long parsed = strtoul(timeout_env, NULL, 10);
+            if (parsed > 0 && parsed <= 600000UL)
+                ppo_timeout_ms = (uint32_t)parsed;
+        }
+
+        const char *ppo_sock = getenv("AI_BRIDGE_SOCK");
+        if (!ppo_sock || !ppo_sock[0])
+            ppo_sock = DEFAULT_SOCKET_PATH;
+
+        const char *dl_sock = getenv("DL_BRIDGE_SOCK");
+        if (!dl_sock || !dl_sock[0])
+            dl_sock = DL_SOCKET_PATH;
+
+        state->ipc = ipc_client_init(ppo_sock, ppo_timeout_ms, 5);
+        if (!ipc_client_is_connected(state->ipc)) {
+            fprintf(stderr, "[mutator] ppo daemon not found — running in fallback mode\n");
+        } else {
+            fprintf(stderr, "[mutator] connected to ppo daemon at %s (timeout=%ums, max_size=%zub)\n",
+                    ppo_sock, ppo_timeout_ms, state->configured_limit);
+        }
+
+        state->dl_ipc = ipc_client_init(dl_sock, 100, 5);
+        if (!ipc_client_is_connected(state->dl_ipc)) {
+            fprintf(stderr, "[mutator] dl daemon not found — running in fallback mode\n");
+        } else {
+            fprintf(stderr, "[mutator] connected to dl daemon at %s\n", dl_sock);
         }
     }
-    state->ipc = ipc_client_init(DEFAULT_SOCKET_PATH, ppo_timeout_ms, 5);
-    if (!ipc_client_is_connected(state->ipc)) {
-        fprintf(stderr, "[mutator] ppo daemon not found — running in fallback mode\n");
-    } else {
-        fprintf(stderr, "[mutator] connected to ppo daemon at %s (timeout=%ums)\n",
-                DEFAULT_SOCKET_PATH, ppo_timeout_ms);
-    }
 
-    /* Initialize decoupled IPC client for DL seed prioritization daemon */
-    state->dl_ipc = ipc_client_init(DL_SOCKET_PATH, 100, 5);
-    if (!ipc_client_is_connected(state->dl_ipc)) {
-        fprintf(stderr, "[mutator] dl daemon not found — running in fallback mode\n");
-    } else {
-        fprintf(stderr, "[mutator] connected to dl daemon at %s\n", DL_SOCKET_PATH);
-    }
-
-    /* Initialise pending action tracking (DOC-1 Step 8) */
     state->last_action        = 0;
     state->has_pending_action = 0;
 
     return state;
 }
 
-/**
- * afl_custom_queue_new_entry – Invoked immediately after a new seed is
- *                               added and calibrated.
- *
- * At this exact moment, data->afl->fsrv.trace_bits genuinely represents
- * THIS candidate seed's calibrated execution trace (resolving DL-3 trace
- * provenance misattribution).
- *
- * Parameters:
- *   data:                Mutator state pointer
- *   filename_new_queue:  File path of the newly enqueued seed
- *   filename_orig_queue: File path of the seed that produced it (or NULL)
- *
- * Returns:
- *   0 (no file modification needed)
- */
 uint8_t afl_custom_queue_new_entry(mutator_state_t *data,
                                    const uint8_t *filename_new_queue,
                                    const uint8_t *filename_orig_queue)
@@ -190,13 +533,11 @@ uint8_t afl_custom_queue_new_entry(mutator_state_t *data,
     if (!data || !data->afl || !data->afl->fsrv.trace_bits)
         return 0;
 
-    /* Extract seed ID from filename if possible, e.g. "id:000005" or "id_000005" */
     uint32_t seed_id = 0;
     if (filename_new_queue) {
         const char *id_ptr = strstr((const char *)filename_new_queue, "id:");
-        if (!id_ptr) {
+        if (!id_ptr)
             id_ptr = strstr((const char *)filename_new_queue, "id_");
-        }
         if (id_ptr) {
             seed_id = (uint32_t)strtoul(id_ptr + 3, NULL, 10);
         } else if (data->afl->queued_items > 0) {
@@ -210,7 +551,6 @@ uint8_t afl_custom_queue_new_entry(mutator_state_t *data,
                     ? (size_t)data->afl->fsrv.map_size
                     : AFL_BITMAP_BYTES;
 
-    /* Snapshot the calibrated trace belonging specifically to this seed */
     trace_begin(&data->trace_buf, seed_id);
     trace_extract_from_bitmap(&data->trace_buf, data->afl->fsrv.trace_bits, map_sz);
 
@@ -220,35 +560,19 @@ uint8_t afl_custom_queue_new_entry(mutator_state_t *data,
     return 0;
 }
 
-/**
- * afl_custom_queue_get – Seed prioritization hook.
- *
- * Called by AFL++ when it is about to switch to a new queue entry.
- * Note (DL-3 Fix): The candidate seed has NOT been executed yet in this cycle.
- * We must NEVER extract fsrv.trace_bits here, as it contains the previous mutant.
- * Instead, we query the pre-saved calibrated trace written during
- * afl_custom_queue_new_entry().
- *
- * First queries the DL seed prioritization daemon (MSG_TRACE_SUBMIT).
- * Falls back to PPO MSG_SEED_QUERY or accept=1 if disconnected/missing.
- */
 uint8_t afl_custom_queue_get(mutator_state_t *data, const uint8_t *filename)
 {
-    (void)filename;   /* Not used; seed is identified by queue index */
+    (void)filename;
 
     if (!data || !data->afl)
         return 1;
 
-    /* 1. Primary: DL Seed Prioritization Daemon */
-    if (ipc_client_is_connected(data->dl_ipc)) {
+    if (data->dl_ipc && ipc_client_is_connected(data->dl_ipc)) {
         uint32_t seed_id = data->afl->current_entry;
 
         char trace_path[TRACE_PATH_MAX];
         snprintf(trace_path, sizeof(trace_path), "%s/%u.trace", TRACE_DIR, seed_id);
 
-        /* Hook lifecycle validation (DL-3):
-         * Ensure calibrated trace file exists and has valid header before scoring.
-         * If missing (e.g. cold start / dry-run initial seed), accept by default. */
         struct stat st;
         if (stat(trace_path, &st) == 0 && st.st_size >= (off_t)(2 * sizeof(uint32_t))) {
             struct trace_submit_msg sub_msg;
@@ -265,13 +589,11 @@ uint8_t afl_custom_queue_get(mutator_state_t *data, const uint8_t *filename)
                 return score_msg.accept;
             }
         } else {
-            /* Trace file not yet calibrated or missing: accept seed by default */
             return 1;
         }
     }
 
-    /* 2. Fallback: Legacy MSG_SEED_QUERY via PPO IPC client */
-    if (ipc_client_is_connected(data->ipc)) {
+    if (data->ipc && ipc_client_is_connected(data->ipc)) {
         struct seed_query_msg query;
         memset(&query, 0, sizeof(query));
         query.type      = MSG_SEED_QUERY;
@@ -290,56 +612,108 @@ uint8_t afl_custom_queue_get(mutator_state_t *data, const uint8_t *filename)
         }
     }
 
-    return 1;   /* Accept on malformed/timeout response */
+    return 1;
 }
 
-/**
- * afl_custom_fuzz – Main mutation hook.
- *
- * Called by AFL++ once per fuzz iteration.  Consumes one operator ID from
- * the action batch cache (replenishing via IPC when the cache is empty),
- * then applies the selected operator to the input buffer.
- */
 size_t afl_custom_fuzz(mutator_state_t *data, uint8_t *buf, size_t buf_size,
                        uint8_t **out_buf, uint8_t *add_buf,
                        size_t add_buf_size, size_t max_size)
 {
-    if (!data || !buf || buf_size == 0)
+    if (!out_buf)
         return 0;
 
-    /* Clamp input to our hard cap */
-    size_t cur_len = (buf_size > data->max_size) ? data->max_size : buf_size;
-    memcpy(data->out_buf, buf, cur_len);
+    if (!data || !data->out_buf) {
+        *out_buf = NULL;
+        return 0;
+    }
 
-    /* Query PPO daemon synchronously for the single next scheduled operator */
-    uint16_t chosen_op        = select_next_action(data);
-    data->last_action         = chosen_op;
-    data->has_pending_action  = 1u;
+    /* ENV-10 Step 4: Compute effective_max BEFORE copying or querying PPO/DL */
+    size_t effective_max = data->configured_limit;
+    if (data->allocated_capacity < effective_max)
+        effective_max = data->allocated_capacity;
+    if (max_size < effective_max)
+        effective_max = max_size;
 
-    /* Note (DOC-1 Step 8): agg_update_history() is invoked inside the NEXT
-     * select_next_action() call after AFL++ finishes executing this mutant,
-     * ensuring operator usage/success/last-op reflect confirmed execution. */
+    if (!buf || buf_size == 0U || effective_max == 0U) {
+        data->skipped_empty_count++;
+        *out_buf = NULL;
+        return 0;
+    }
 
-    /* Apply the selected mutation */
-    size_t effective_max = (max_size < data->max_size) ? max_size : data->max_size;
-    size_t mutated_len   = mutate_apply(chosen_op,
-                                        data->out_buf, cur_len,
-                                        add_buf, add_buf_size,
-                                        effective_max);
+    /* Reject oversized seeds explicitly without silent truncation and without
+     * sampling a phantom PPO action or disturbing pending reward feedback! */
+    if (buf_size > effective_max) {
+        data->skipped_oversize_count++;
+        if (data->skipped_oversize_count == 1ULL ||
+            (data->skipped_oversize_count % 1000ULL) == 0ULL) {
+            fprintf(stderr,
+                    "[mutator] skipping oversized seed (%zu bytes > effective_max %zu; "
+                    "skipped=%llu)\n",
+                    buf_size, effective_max,
+                    (unsigned long long)data->skipped_oversize_count);
+        }
+        *out_buf = NULL;
+        return 0;
+    }
+
+    /* Copy the complete eligible seed verbatim (zero truncation) */
+    memcpy(data->out_buf, buf, buf_size);
+
+    /* Query PPO synchronously (processes deferred feedback from previous valid run) */
+    uint16_t chosen_op       = select_next_action(data);
+    data->last_action        = chosen_op;
+    data->has_pending_action = 1u;
+
+    size_t mutated_len = mutate_apply(chosen_op,
+                                      data->out_buf, buf_size,
+                                      add_buf, add_buf_size,
+                                      effective_max);
+    if (mutated_len > effective_max)
+        mutated_len = effective_max;
+    if (mutated_len == 0U) {
+        *out_buf = NULL;
+        return 0;
+    }
+
+    /* Prepare per-execution LAVA SHM bug observation slot */
+    data->last_mutated_len = mutated_len;
+    reset_lava_shm_for_exec(data);
 
     *out_buf = data->out_buf;
     return mutated_len;
 }
 
-/**
- * afl_custom_deinit – Release all resources.
- *
- * Called by AFL++ when the fuzzing session ends.
- */
 void afl_custom_deinit(mutator_state_t *data)
 {
     if (!data)
         return;
+
+    /* Harvest any final execution's LAVA bug triggers before teardown */
+    if (data->has_pending_action && data->lava_shm) {
+        uint8_t crash_now = (data->afl && data->afl->saved_crashes > data->agg.prev_crashes)
+                            ? 1u : 0u;
+        uint32_t prev_seed = data->agg.prev_entry;
+        (void)harvest_pending_lava_bugs(data, crash_now, prev_seed,
+                                        data->agg.total_execs + 1ULL);
+    }
+
+    if (data->bug_events_fp) {
+        fflush(data->bug_events_fp);
+        fclose(data->bug_events_fp);
+        data->bug_events_fp = NULL;
+    }
+    if (data->lava_shm) {
+        munmap(data->lava_shm, sizeof(lava_bug_shm_t));
+        data->lava_shm = NULL;
+    }
+    if (data->lava_shm_fd >= 0) {
+        close(data->lava_shm_fd);
+        data->lava_shm_fd = -1;
+    }
+
+    free(data->valid_bug_bits);
+    free(data->seen_bug_bits);
+
     if (data->ipc)
         ipc_client_close(data->ipc);
     if (data->dl_ipc)

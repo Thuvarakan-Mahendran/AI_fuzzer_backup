@@ -83,14 +83,13 @@ class DLConfig:
     """Number of gradient updates between hard target-network copies.
     Hard copy (not Polyak averaging). Implementation choice (spec §28)."""
 
-    MIN_BUFFER_SIZE: int = 1_000
+    MIN_BUFFER_SIZE: int = 128
     """Minimum replay buffer occupancy before training begins.
-    Ensures sufficient diversity before first gradient update.
-    Implementation choice."""
+    Sized for seed-round transitions (DL-7/DL-10 pushes once per productive
+    seed round, still >= 4 * BATCH_SIZE)."""
 
     TRAIN_INTERVAL: int = 4
-    """Run one gradient step every N new transitions pushed to buffer.
-    Implementation choice."""
+    """Run one gradient step per N newly pushed transitions in BackgroundDQNWorker."""
 
     MAX_GRAD_NORM: float = 1.0
     """Maximum gradient norm for gradient clipping.
@@ -102,12 +101,14 @@ class DLConfig:
     # -----------------------------------------------------------------------
     LAMBDA_CRASH: float = 10.0
     """Reward weight for crash discoveries.
-    Matches LAMBDA_CRASH in adaptive-fuzzer/c_mutator/aggregator.c (line 22)
-    and ppo_scheduler/config.py for cross-module consistency."""
+    Matches LAMBDA_CRASH in adaptive-fuzzer/c_mutator/aggregator.c."""
 
     LAMBDA_NOVELTY: float = 1.0
     """Reward weight for novel coverage discoveries.
-    Matches LAMBDA_NOVELTY in adaptive-fuzzer/c_mutator/aggregator.c (line 23)."""
+    Matches LAMBDA_NOVELTY in adaptive-fuzzer/c_mutator/aggregator.c."""
+
+    REWARD_MODE: str = "crash_only"
+    """Fault reward mode ('crash_only' or 'generalized_fault'; ENV-3)."""
 
     # -----------------------------------------------------------------------
     # Seed ranking / acceptance
@@ -213,6 +214,16 @@ class DLConfig:
         if self.TARGET_SYNC < 1:
             raise ValueError(
                 f"TARGET_SYNC must be >= 1, got {self.TARGET_SYNC}"
+            )
+
+        if self.TRAIN_INTERVAL < 1:
+            raise ValueError(
+                f"TRAIN_INTERVAL must be >= 1, got {self.TRAIN_INTERVAL}"
+            )
+
+        if self.REWARD_MODE not in ("crash_only", "generalized_fault"):
+            raise ValueError(
+                f"REWARD_MODE must be 'crash_only' or 'generalized_fault', got {self.REWARD_MODE!r}"
             )
 
         if not (0.0 < self.ACCEPT_PERCENTILE <= 100.0):

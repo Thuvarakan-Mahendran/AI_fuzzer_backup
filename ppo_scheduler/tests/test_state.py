@@ -16,18 +16,18 @@ from ppo_scheduler.state_preprocessor import (
 )
 
 
-def make_valid_state(action_dim: int = 8) -> np.ndarray:
-    """Construct a minimal valid 192-D state."""
-    s = np.zeros(192, dtype=np.float32)
+def make_valid_state(action_dim: int = 18) -> np.ndarray:
+    """Construct a minimal valid Schema v3 198-D state."""
+    s = np.zeros(198, dtype=np.float32)
     # Binary coverage (some 1s)
     s[0:10] = 1.0
     # L1-normalised usage (sum ≤ 1)
     s[128] = 0.5
     s[129] = 0.5
-    # last-op one-hot at index 2
-    s[162] = 1.0
-    # telemetry: arbitrary finite values in [0,1]
-    s[176:192] = 0.5
+    # last-op one-hot at index 2 (LAST_OP_SLICE = [164:182])
+    s[166] = 1.0
+    # telemetry: arbitrary finite values in [0,1] ([182:198])
+    s[182:198] = 0.5
     return s
 
 
@@ -40,14 +40,14 @@ def test_valid_state_passes():
     validate_state(s)  # must not raise
 
 
-def test_wrong_shape_191():
+def test_wrong_shape_197():
     with pytest.raises(ValueError, match="shape"):
-        validate_state(np.zeros(191, dtype=np.float32))
+        validate_state(np.zeros(197, dtype=np.float32))
 
 
-def test_wrong_shape_193():
+def test_wrong_shape_199():
     with pytest.raises(ValueError, match="shape"):
-        validate_state(np.zeros(193, dtype=np.float32))
+        validate_state(np.zeros(199, dtype=np.float32))
 
 
 # ---------------------------------------------------------------------------
@@ -106,15 +106,15 @@ def test_all_zero_last_op_valid():
 def test_valid_one_hot_last_op():
     s = make_valid_state()
     s[LAST_OP_SLICE] = 0.0
-    s[160] = 1.0  # operator 0
+    s[164] = 1.0  # operator 0
     validate_state(s)
 
 
 def test_invalid_last_op_two_ones_raises():
     s = make_valid_state()
     s[LAST_OP_SLICE] = 0.0
-    s[160] = 1.0
-    s[161] = 1.0  # two ones → invalid
+    s[164] = 1.0
+    s[165] = 1.0  # two ones → invalid
     with pytest.raises(ValueError, match="one-hot"):
         validate_state(s)
 
@@ -124,23 +124,23 @@ def test_invalid_last_op_two_ones_raises():
 # ---------------------------------------------------------------------------
 
 def test_slice_lengths():
-    assert len(range(*COVERAGE_SLICE.indices(192))) == 128
-    assert len(range(*USAGE_SLICE.indices(192)))    == 16
-    assert len(range(*SUCCESS_SLICE.indices(192)))  == 16
-    assert len(range(*LAST_OP_SLICE.indices(192)))  == 16
-    assert len(range(*TELEM_SLICE.indices(192)))    == 16
+    assert len(range(*COVERAGE_SLICE.indices(198))) == 128
+    assert len(range(*USAGE_SLICE.indices(198)))    == 18
+    assert len(range(*SUCCESS_SLICE.indices(198)))  == 18
+    assert len(range(*LAST_OP_SLICE.indices(198)))  == 18
+    assert len(range(*TELEM_SLICE.indices(198)))    == 16
 
 
 def test_frozen_rollout_normalizer_until_snapshot_commit():
     """StatePreprocessor keeps active normalizer frozen mid-rollout until commit_normalizer_snapshot() (PPO-5/6)."""
     from ppo_scheduler.state_preprocessor import StatePreprocessor
 
-    cfg = PPOConfig(ACTION_DIM=14)
+    cfg = PPOConfig(ACTION_DIM=18)
     prep = StatePreprocessor(cfg)
     prep.train_mode()
 
-    s1 = make_valid_state(action_dim=14)
-    s2 = make_valid_state(action_dim=14)
+    s1 = make_valid_state(action_dim=18)
+    s2 = make_valid_state(action_dim=18)
     s2[128] = 0.9
 
     # Repeated normalization of s1 before commit must return identical values even after s2 is staged

@@ -1,18 +1,23 @@
 /*
  * protocol.h – Binary IPC wire protocol between the C mutator and the
- *              Python PPO scheduler daemon.
+ *              Python PPO / DL daemons (Schema v3: ENV-2 + ENV-3).
  *
  * All structs are __attribute__((packed)) to guarantee zero-copy
  * serialization compatible with Python's struct.unpack / np.frombuffer.
  *
  * Transport: UNIX domain socket, SOCK_SEQPACKET
- * Socket path: DEFAULT_SOCKET_PATH (/tmp/afl_ai_bridge.sock)
+ * Socket paths:
+ *   PPO: DEFAULT_SOCKET_PATH (/tmp/afl_ai_bridge.sock)
+ *   DL : DL_SOCKET_PATH      (/tmp/afl_dl_bridge.sock)
  *
  * Message flow:
- *   C → Python : MSG_MUT_REQ    (192-D PPO state + deferred reward/outcomes, 283 bytes)
- *   Python → C : MSG_MUT_RESP   (single operator ID, 3 bytes)
- *   C → Python : MSG_SEED_QUERY (execution trace for seed prioritization, 2057 bytes)
- *   Python → C : MSG_SEED_VERD  (accept/skip verdict + Q-value, 6 bytes)
+ *   C → Python : MSG_MUT_REQ      (198-D PPO state + outcomes, 308 bytes)
+ *   Python → C : MSG_MUT_RESP     (single operator ID 0..17, 3 bytes)
+ *   C → Python : MSG_SEED_QUERY   (execution trace for seed query, 2057 bytes)
+ *   Python → C : MSG_SEED_VERD    (accept/skip verdict + Q-value, 6 bytes)
+ *   C → Python : MSG_TRACE_SUBMIT (seed_id + /dev/shm trace path, 261 bytes)
+ *   Python → C : MSG_TRACE_SCORE  (Q-value + accept verdict, 6 bytes)
+ *   C → Python : MSG_DL_REWARD    (seed outcome feedback + bug indicator, 15 bytes)
  */
 
 #ifndef PROTOCOL_H
@@ -20,15 +25,18 @@
 
 #include <stdint.h>
 
+#define IPC_PROTOCOL_SCHEMA_VERSION 3
+
 /* -------------------------------------------------------------------------
- * Socket path
+ * Socket paths & limits
  * ------------------------------------------------------------------------- */
 #define DEFAULT_SOCKET_PATH "/tmp/afl_ai_bridge.sock"
 #define DL_SOCKET_PATH      "/tmp/afl_dl_bridge.sock"
 #define TRACE_PATH_MAX      256
+#define TRACE_STEPS_MAX     512
 
-/* Maximum trace steps in a seed query */
-#define TRACE_STEPS_MAX 512
+/* PPO Schema v3 dimensions (ENV-2: 18 operators -> 3*18 + 16 = 70 history floats) */
+#define IPC_HISTORY_FLOATS  70
 
 /* -------------------------------------------------------------------------
  * Message type tag (first byte of every message)
@@ -53,11 +61,7 @@ struct trace_step {
 } __attribute__((packed));
 
 /* -------------------------------------------------------------------------
- * MSG_SEED_QUERY – C → Python
- *
- * Sent once per newly enqueued seed so the Python DL scorer can decide
- * whether to prioritize, accept, or skip this entry.
- * Total size: 1 + 4 + 4 + (512 * 4) = 2057 bytes.
+ * MSG_SEED_QUERY – C → Python (Total size: 2057 bytes)
  * ------------------------------------------------------------------------- */
 struct seed_query_msg {
     uint8_t           type;                       /* MSG_SEED_QUERY (0x03)   */
@@ -67,11 +71,7 @@ struct seed_query_msg {
 } __attribute__((packed));
 
 /* -------------------------------------------------------------------------
- * MSG_SEED_VERD – Python → C
- *
- * Python responds with an accept/skip decision and an optional Q-value
- * estimate to be logged for analysis.
- * Total size: 1 + 4 + 1 = 6 bytes.
+ * MSG_SEED_VERD – Python → C (Total size: 6 bytes)
  * ------------------------------------------------------------------------- */
 struct seed_verdict_msg {
     uint8_t  type;      /* MSG_SEED_VERD (0x04)                              */
@@ -80,23 +80,16 @@ struct seed_verdict_msg {
 } __attribute__((packed));
 
 /* -------------------------------------------------------------------------
- * MSG_TRACE_SUBMIT – C → Python
- *
- * Sent by mutator/trace collector to notify the Python DL daemon of a
- * newly generated variable-length trace stored in /dev/shm.
- * Total size: 1 + 4 + 256 = 261 bytes.
+ * MSG_TRACE_SUBMIT – C → Python (Total size: 261 bytes)
  * ------------------------------------------------------------------------- */
 struct trace_submit_msg {
     uint8_t  type;                        /* MSG_TRACE_SUBMIT (0x05)         */
     uint32_t seed_id;                     /* Monotonic queue ID / entry idx  */
-    char     trace_path[TRACE_PATH_MAX];  /* Path to trace file in /dev/shm */
+    char     trace_path[TRACE_PATH_MAX];  /* Path to trace file in /dev/shm  */
 } __attribute__((packed));
 
 /* -------------------------------------------------------------------------
- * MSG_TRACE_SCORE – Python → C
- *
- * Python DL daemon responds with an estimated Q-value and accept/skip verdict.
- * Total size: 1 + 4 + 1 = 6 bytes.
+ * MSG_TRACE_SCORE – Python → C (Total size: 6 bytes)
  * ------------------------------------------------------------------------- */
 struct trace_score_msg {
     uint8_t  type;      /* MSG_TRACE_SCORE (0x06)                            */
@@ -105,56 +98,47 @@ struct trace_score_msg {
 } __attribute__((packed));
 
 /* -------------------------------------------------------------------------
- * MSG_DL_REWARD – C → Python
+ * MSG_DL_REWARD – C → Python (ENV-3 extended)
  *
- * Sent after fuzzing a seed finishes to provide real-time feedback
- * directly into the DL replay buffer.
- * Total size: 1 + 4 + 4 + 1 + 4 = 14 bytes.
+ * Total size: 1 + 4 + 4 + 1 + 1 + 4 = 15 bytes.
  * ------------------------------------------------------------------------- */
 struct dl_reward_msg {
     uint8_t  type;           /* MSG_DL_REWARD (0x07)                        */
     uint32_t seed_id;        /* Seed queue index that was fuzzed            */
     uint32_t delta_edges;    /* New coverage bitmap edges discovered        */
-    uint8_t  found_crash;    /* 1 if new crash observed, else 0             */
+    uint8_t  found_crash;    /* 1 if newly saved AFL++ crash observed       */
+    uint8_t  found_new_bug;  /* 1 if first sighting of validated bug ID     */
     uint32_t total_execs;    /* Cumulative campaign executions counter      */
 } __attribute__((packed));
 
 /* -------------------------------------------------------------------------
- * MSG_MUT_REQ – C → Python
+ * MSG_MUT_REQ – C → Python (Schema v3: ENV-2 198-D + ENV-3 bug outcome)
  *
- * Sent each time the local action batch runs out.  Contains the deferred
- * reward R_{t-1} computed by the aggregator from the previous execution,
- * plus the current 192-D PPO state encoded as:
- *
- *   coverage_vec[16]  = 128 binary bits packed into 16 bytes
- *                       (state[0:128] of the 192-D PPO contract)
- *   history_vec[64]   = 64 float32 values covering:
- *                         [0:16]  operator usage  (state[128:144])
- *                         [16:32] operator success (state[144:160])
- *                         [32:48] last-op one-hot  (state[160:176])
- *                         [48:64] campaign telem.  (state[176:192])
- * Total size: 1 + 4 + 16 + 256 + 1 + 4 + 1 = 283 bytes.
+ *   coverage_vec[16]  = 128 binary bits packed into 16 bytes (state[0:128])
+ *   history_vec[70]   = 70 float32 values covering:
+ *                         [0:18]  operator usage   (state[128:146])
+ *                         [18:36] operator success (state[146:164])
+ *                         [36:54] last-op one-hot  (state[164:182])
+ *                         [54:70] campaign telem.  (state[182:198])
+ * Total size: 1 + 4 + 16 + 280 + 1 + 4 + 1 + 1 = 308 bytes.
  * ------------------------------------------------------------------------- */
 struct mut_request_msg {
-    uint8_t  type;              /* MSG_MUT_REQ (0x01)                         */
-    float    deferred_reward;   /* R_{t-1} from aggregator snapshot diff      */
-    uint8_t  coverage_vec[16];  /* 128 coverage bits packed as 16 bytes       */
-    float    history_vec[64];   /* 64-D mutation history + telemetry          */
-    uint8_t  queue_cur_changed; /* 1 if AFL++ switched to a new seed          */
-    uint32_t delta_edges;       /* New cumulative coverage edges from R_{t-1} */
-    uint8_t  found_crash;       /* 1 if preceding execution triggered a crash */
+    uint8_t  type;                            /* MSG_MUT_REQ (0x01)               */
+    float    deferred_reward;                 /* R_{t-1} from aggregator          */
+    uint8_t  coverage_vec[16];                /* 128 coverage bits (16 bytes)     */
+    float    history_vec[IPC_HISTORY_FLOATS]; /* 70-D mutation history + telem    */
+    uint8_t  queue_cur_changed;               /* 1 if AFL++ switched queue seed   */
+    uint32_t delta_edges;                     /* New cumulative edges from R_{t-1}*/
+    uint8_t  found_crash;                     /* 1 if preceding exec saved crash  */
+    uint8_t  found_new_bug;                   /* 1 if preceding exec hit new bug  */
 } __attribute__((packed));
 
 /* -------------------------------------------------------------------------
- * MSG_MUT_RESP – Python → C (Single-step action response)
- *
- * Python PPO agent replies with a single scheduled operator ID to be applied
- * to the seed for the current execution.
- * Total size: 1 + 2 = 3 bytes.
+ * MSG_MUT_RESP – Python → C (Total size: 3 bytes)
  * ------------------------------------------------------------------------- */
 struct mut_response_msg {
     uint8_t  type;    /* MSG_MUT_RESP (0x02)                        */
-    uint16_t action;  /* Selected Operator ID (mutator_op_t value)  */
+    uint16_t action;  /* Selected Operator ID (0..17)               */
 } __attribute__((packed));
 
 #endif /* PROTOCOL_H */

@@ -4,26 +4,18 @@
  * Connects the fuzzer's mutated byte stream to the standalone Modbus RTU
  * frame-processing logic exposed by modbus_rtu.c.
  *
- * Entry-point contract (modbusprompt.md §4.6):
- *   The harness calls  modbus_rtu_fuzz_inject(data, len)  which:
- *     - validates pointer and length,
- *     - resets all internal parser state,
- *     - clamps input to MODBUS_MAX_FRAME_SIZE (256 bytes),
- *     - ingests bytes byte-by-byte,
- *     - synchronously signals frame completion, and
- *     - triggers the protocol dispatcher.
+ * Supports both:
+ *   1. AFL++ persistent stdin mode (argc <= 1, __AFL_LOOP(1000))
+ *   2. Direct file argument mode (argc > 1, e.g. smoke tests or @@ replay)
  *
- * Compile for native fuzzing (inside adaptive-fuzzer/):
- *   afl-clang-fast -fsanitize=address -O2 \
- *       -Itargets/modbus/include \
- *       targets/modbus/modbus_rtu.c targets/modbus/harness_modbus.c \
- *       -o build/native/fuzzer_modbus_native
+ * Enforces NDEBUG-immune cross-architecture safety invariants (ENV-8).
  */
 
 #include <unistd.h>
+#include <fcntl.h>
 #include <stdint.h>
 #include <stddef.h>
-#include <assert.h>
+#include <stdlib.h>
 #include <string.h>
 #include <stdio.h>
 
@@ -36,92 +28,68 @@ const char *__asan_default_options(void)
     return "detect_leaks=0";
 }
 
-/* -------------------------------------------------------------------------
- * Public symbol from modbus_rtu.c (Mod 4.6 entry point)
- * ---------------------------------------------------------------------- */
-
 extern void modbus_rtu_fuzz_inject(const uint8_t *data, size_t len);
 
-/* -------------------------------------------------------------------------
- * Constants
- * ---------------------------------------------------------------------- */
-
-/**
- * HARNESS_BUF_SIZE – read buffer for stdin input.
- *
- * Intentionally larger than MODBUS_MAX_FRAME_SIZE (256) so that we can
- * observe how the target handles over-sized inputs: modbus_rtu_fuzz_inject()
- * will clamp them internally to 256 bytes.
- */
 #define HARNESS_BUF_SIZE  512U
 
-/* -------------------------------------------------------------------------
- * Fuzz entry point
- * ---------------------------------------------------------------------- */
+#define HARNESS_INVARIANT(cond)                                               \
+    do {                                                                      \
+        if (!(cond)) {                                                        \
+            fprintf(stderr, "[MODBUS_HARNESS_INVARIANT] %s:%d: %s\n",         \
+                    __FILE__, __LINE__, #cond);                               \
+            abort();                                                          \
+        }                                                                     \
+    } while (0)
 
-/**
- * fuzz_target_entry – persistent-mode hook anchor.
- *
- * Reads mutated bytes from stdin, then delegates to modbus_rtu_fuzz_inject()
- * which owns reset, ingestion, and dispatch.  Post-execution invariants are
- * checked after the call returns.
- */
-void fuzz_target_entry(void)
+static void verify_modbus_post_invariants(void)
 {
-    /*
-     * Static buffer – allocated once per process, reused each iteration.
-     * modbus_rtu_fuzz_inject() copies what it needs into its own internal
-     * buffer, so no caller-owned pointer is retained after the call.
-     */
+    const struct modbus_context *ctx = modbus_rtu_get_context();
+    HARNESS_INVARIANT(ctx != NULL);
+    HARNESS_INVARIANT(ctx->cfg != NULL);
+    HARNESS_INVARIANT(ctx->cfg->uart_buf_ctr <= MODBUS_MAX_FRAME_SIZE);
+    HARNESS_INVARIANT(ctx->rx_adu.length <= sizeof(ctx->rx_adu.data));
+    HARNESS_INVARIANT(ctx->tx_adu.length <= sizeof(ctx->tx_adu.data));
+}
+
+void fuzz_target_entry_fd(int fd)
+{
     static uint8_t input_buf[HARNESS_BUF_SIZE];
 
-    /* Read one test case from the AFL++ mutated input channel (stdin) */
-    ssize_t n = read(STDIN_FILENO, input_buf, sizeof(input_buf));
+    ssize_t n = read(fd, input_buf, sizeof(input_buf));
     if (n <= 0) {
-        /*
-         * Zero-length input: pass len=0 to let the implementation handle
-         * it (early return inside modbus_rtu_fuzz_inject).
-         */
         modbus_rtu_fuzz_inject(input_buf, 0U);
         return;
     }
 
-    /* Invoke the harness entry point – reset + ingest + dispatch */
     modbus_rtu_fuzz_inject(input_buf, (size_t)n);
-
-    /*
-     * Post-execution invariant check.
-     *
-     * The internal context is opaque from here, but AddressSanitizer
-     * (enabled at compile-time with -fsanitize=address) will catch any
-     * heap/stack overflows.  Protocol-level assertions can be added via
-     * an accessor once the context is exposed.
-     *
-     * Example (extend when modbus_rtu_get_context() is available):
-     *
-     *   const struct modbus_context *ctx = modbus_rtu_get_context();
-     *   assert(ctx->cfg->uart_buf_ctr <= MODBUS_MAX_FRAME_SIZE);
-     */
+    verify_modbus_post_invariants();
 }
 
-/* -------------------------------------------------------------------------
- * main – single-run or persistent-loop invocation
- * ---------------------------------------------------------------------- */
-
-int main(void)
+int main(int argc, char **argv)
 {
 #ifdef __AFL_HAVE_MANUAL_CONTROL
-    /*
-     * AFL++ persistent mode: fork once, iterate up to 1 000 times, then
-     * respawn.  Amortises fork() cost → dramatically higher throughput.
-     */
     __AFL_INIT();
     while (__AFL_LOOP(1000)) {
-        fuzz_target_entry();
+        if (argc > 1 && argv[1] != NULL) {
+            int fd = open(argv[1], O_RDONLY);
+            if (fd >= 0) {
+                fuzz_target_entry_fd(fd);
+                close(fd);
+            }
+        } else {
+            fuzz_target_entry_fd(STDIN_FILENO);
+        }
     }
 #else
-    /* Standard single-run mode – useful for debugging with a fixed input. */
-    fuzz_target_entry();
+    if (argc > 1 && argv[1] != NULL) {
+        int fd = open(argv[1], O_RDONLY);
+        if (fd < 0)
+            return 1;
+        fuzz_target_entry_fd(fd);
+        close(fd);
+    } else {
+        fuzz_target_entry_fd(STDIN_FILENO);
+    }
 #endif
     return 0;
 }

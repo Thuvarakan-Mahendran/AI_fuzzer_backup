@@ -54,14 +54,14 @@ operators.o: operators.c operators.h
 trace_collector.o: trace_collector.c trace_collector.h
 	$(CC) $(CFLAGS) -c $< -o $@
 
-mutator.o: mutator.c mutator.h protocol.h aggregator.h operators.h trace_collector.h $(IPC_DIR)/client_c/socket_client.h
+mutator.o: mutator.c mutator.h protocol.h aggregator.h operators.h trace_collector.h $(IPC_DIR)/common/lava_bug_shm.h $(IPC_DIR)/client_c/socket_client.h
 	$(CC) $(CFLAGS) -c $< -o $@
 
 # -----------------------------------------------------------------------------
-# Unit test binary (aggregator only – no AFL++ link-time deps)
+# Unit test binary (aggregator + operators + mutator ENV-2/3/10 regression suite)
 # -----------------------------------------------------------------------------
-test_agg: tests/test_aggregator.c aggregator.o
-	$(CC) $(CFLAGS) tests/test_aggregator.c aggregator.o -o $@ -lm
+test_agg: tests/test_aggregator.c $(LIB_OBJS) $(IPC_OBJ)
+	$(CC) $(CFLAGS) tests/test_aggregator.c $(LIB_OBJS) $(IPC_OBJ) -o $@ -lm
 	@echo "[c_mutator] Built $@"
 
 # -----------------------------------------------------------------------------

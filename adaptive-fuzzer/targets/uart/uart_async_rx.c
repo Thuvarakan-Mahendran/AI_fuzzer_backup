@@ -132,7 +132,8 @@ static struct uart_async_rx_buf *get_buf(struct uart_async_rx *rx_data, uint8_t 
  * No stale data crosses iterations because uart_mock_inject() resets first.
  * ========================================================================= */
 
-#define UART_FIFO_SIZE  512U
+/* ENV-10: Match HARNESS_BUF_SIZE (640U) and stream_640b.bin canonical seed */
+#define UART_FIFO_SIZE  640U
 
 typedef struct {
     uint8_t  buf[UART_FIFO_SIZE];

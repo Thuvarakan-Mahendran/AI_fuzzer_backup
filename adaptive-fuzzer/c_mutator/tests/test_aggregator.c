@@ -15,11 +15,16 @@
  */
 
 #include "../aggregator.h"
+#include "../operators.h"
+#include "../mutator.h"
 
 #include <stdio.h>
+#include <stdlib.h>
 #include <assert.h>
 #include <string.h>
 #include <math.h>
+#include <unistd.h>
+#include <sys/stat.h>
 
 /* ---- Helpers ---------------------------------------------------------- */
 
@@ -376,46 +381,41 @@ static int test_doc1_enriched_state_blocks(void)
     float r0 = agg_compute_reward(&agg, &s0);
     struct mut_request_msg m0;
     agg_build_mut_request(&agg, &s0, r0, &m0);
-    for (int i = 0; i < 16; i++) {
+    for (int i = 0; i < OPERATOR_BLOCK_SLOTS; i++) {
         if (m0.history_vec[HIST_LAST_OP_OFFSET + i] != 0.0f)
             FAIL("test_doc1_enriched_state_blocks", "Initial last-op slice must be all-zero");
     }
 
-    /* Step 1: Operator 5 executes and discovers new coverage (bm1) */
+    /* Step 1: Operator 17 (OP_INTERESTING_32) executes and discovers new coverage (bm1) */
     float r1 = agg_compute_reward(&agg, &s1);
     (void)r1;
-    agg_update_history(&agg, 5);
-    if (!floats_close(agg.history[HIST_USAGE_OFFSET + 5], 1.0f - USAGE_EMA_BETA, 1e-6f))
-        FAIL("test_doc1_enriched_state_blocks", "Bounded usage EMA mismatch after 1st op");
-    if (!floats_close(agg.history[HIST_SUCCESS_OFFSET + 5], 1.0f - SUCCESS_EMA_BETA, 1e-6f))
-        FAIL("test_doc1_enriched_state_blocks", "Success EMA mismatch on coverage gain");
-    if (agg.op_exec_counts[5] != 1 || agg.op_exec_counts[2] != 0)
+    agg_update_history(&agg, 17);
+    if (!floats_close(agg.history[HIST_USAGE_OFFSET + 17], 1.0f - USAGE_EMA_BETA, 1e-6f))
+        FAIL("test_doc1_enriched_state_blocks", "Bounded usage EMA mismatch after op 17");
+    if (!floats_close(agg.history[HIST_SUCCESS_OFFSET + 17], 1.0f - SUCCESS_EMA_BETA, 1e-6f))
+        FAIL("test_doc1_enriched_state_blocks", "Success EMA mismatch on coverage gain for op 17");
+    if (agg.op_exec_counts[17] != 1 || agg.op_exec_counts[2] != 0)
         FAIL("test_doc1_enriched_state_blocks", "op_exec_counts must distinguish tested vs untested");
-    if (agg.history[HIST_LAST_OP_OFFSET + 5] != 1.0f)
-        FAIL("test_doc1_enriched_state_blocks", "last-op one-hot not set at index 5");
+    if (agg.history[HIST_LAST_OP_OFFSET + 17] != 1.0f)
+        FAIL("test_doc1_enriched_state_blocks", "last-op one-hot not set at index 17");
 
-    /* Step 2: Operator 5 executes again with 0 new coverage -> success EMA decays, last-op stays 5;
-     * then Operator 2 executes with 0 new coverage -> op 5 success EMA unchanged, last-op moves to 2 */
+    /* Step 2: Operator 17 executes again with 0 new coverage -> success EMA decays */
     float r2 = agg_compute_reward(&agg, &s1);
     (void)r2;
-    agg_update_history(&agg, 5);
-    float op5_succ_after_fail = agg.history[HIST_SUCCESS_OFFSET + 5];
-    if (op5_succ_after_fail >= (1.0f - SUCCESS_EMA_BETA))
-        FAIL("test_doc1_enriched_state_blocks", "Op 5 success EMA must decay on zero-coverage step");
+    agg_update_history(&agg, 17);
+    float op17_succ_after_fail = agg.history[HIST_SUCCESS_OFFSET + 17];
+    if (op17_succ_after_fail >= (1.0f - SUCCESS_EMA_BETA))
+        FAIL("test_doc1_enriched_state_blocks", "Op 17 success EMA must decay on zero-coverage step");
 
     agg_compute_reward(&agg, &s1);
     agg_update_history(&agg, 2);
-    if (!floats_close(agg.history[HIST_SUCCESS_OFFSET + 5], op5_succ_after_fail, 1e-7f))
+    if (!floats_close(agg.history[HIST_SUCCESS_OFFSET + 17], op17_succ_after_fail, 1e-7f))
         FAIL("test_doc1_enriched_state_blocks", "Non-executed operator success EMA must stay unchanged");
-    if (agg.history[HIST_LAST_OP_OFFSET + 5] != 0.0f || agg.history[HIST_LAST_OP_OFFSET + 2] != 1.0f)
-        FAIL("test_doc1_enriched_state_blocks", "last-op one-hot must move cleanly from 5 to 2");
+    if (agg.history[HIST_LAST_OP_OFFSET + 17] != 0.0f || agg.history[HIST_LAST_OP_OFFSET + 2] != 1.0f)
+        FAIL("test_doc1_enriched_state_blocks", "last-op one-hot must move cleanly from 17 to 2");
 
-    /* Verify reserved slots across all blocks stay strictly 0.0f */
-    if (agg.history[14] != 0.0f || agg.history[15] != 0.0f ||
-        agg.history[30] != 0.0f || agg.history[31] != 0.0f ||
-        agg.history[46] != 0.0f || agg.history[47] != 0.0f ||
-        agg.history[HIST_TELEM_OFFSET + LIVE_TELEM_RESERVED] != 0.0f)
-        FAIL("test_doc1_enriched_state_blocks", "Reserved slots must remain 0.0f");
+    if (agg.history[HIST_TELEM_OFFSET + LIVE_TELEM_RESERVED] != 0.0f)
+        FAIL("test_doc1_enriched_state_blocks", "Reserved telemetry slot must remain 0.0f");
 
     PASS("test_doc1_enriched_state_blocks");
     return 0;
@@ -474,12 +474,16 @@ static int test_doc1_telemetry_and_seed_reset(void)
     return 0;
 }
 
-/* ---- Test 11: PPO-9 Disaggregated outcome fields in MSG_MUT_REQ ------- */
+/* ---- Test 11: Schema v3 MSG_MUT_REQ & MSG_DL_REWARD layout ------------ */
 
 static int test_ppo9_mut_req_outcome_fields(void)
 {
-    if (sizeof(struct mut_request_msg) != 283)
-        FAIL("test_ppo9_mut_req_outcome_fields", "sizeof(struct mut_request_msg) must be 283 bytes");
+    if (sizeof(struct mut_request_msg) != 308)
+        FAIL("test_ppo9_mut_req_outcome_fields", "sizeof(struct mut_request_msg) must be 308 bytes (schema v3)");
+    if (sizeof(struct dl_reward_msg) != 15)
+        FAIL("test_ppo9_mut_req_outcome_fields", "sizeof(struct dl_reward_msg) must be 15 bytes (schema v3)");
+    if (PPO_STATE_DIM != 198 || HISTORY_DIM != 70 || ACTIVE_OPERATORS != 18)
+        FAIL("test_ppo9_mut_req_outcome_fields", "PPO_STATE_DIM=198, HISTORY_DIM=70, ACTIVE_OPERATORS=18 expected");
 
     aggregator_t agg;
     agg_init(&agg);
@@ -490,17 +494,299 @@ static int test_ppo9_mut_req_outcome_fields(void)
     bm1[0] = 0x07; /* 3 novel bits */
 
     afl_snapshot_t s0 = { .trace_bits = bm0, .bitmap_size = AFL_BITMAP_BYTES, .saved_crashes = 0 };
-    afl_snapshot_t s1 = { .trace_bits = bm1, .bitmap_size = AFL_BITMAP_BYTES, .saved_crashes = 1 };
+    afl_snapshot_t s1 = { .trace_bits = bm1, .bitmap_size = AFL_BITMAP_BYTES, .saved_crashes = 1, .found_new_bug = 1 };
 
     agg_compute_reward(&agg, &s0);
     float r1 = agg_compute_reward(&agg, &s1);
 
     struct mut_request_msg msg;
     agg_build_mut_request(&agg, &s1, r1, &msg);
-    if (msg.delta_edges != 3 || msg.found_crash != 1)
-        FAIL("test_ppo9_mut_req_outcome_fields", "delta_edges=3 and found_crash=1 expected in MSG_MUT_REQ");
+    if (msg.delta_edges != 3 || msg.found_crash != 1 || msg.found_new_bug != 1)
+        FAIL("test_ppo9_mut_req_outcome_fields", "delta_edges=3, found_crash=1, found_new_bug=1 expected");
 
     PASS("test_ppo9_mut_req_outcome_fields");
+    return 0;
+}
+
+/* ---- Test 12: ENV-2 18-Operator Pool Boundary & Name Verification ----- */
+
+static int test_env2_18_operators(void)
+{
+    if (TOTAL_OPERATORS != 18)
+        FAIL("test_env2_18_operators", "TOTAL_OPERATORS must be 18");
+
+    const size_t test_sizes[] = { 1, 2, 3, 4, 7, 255, 256, 257, 4096 };
+    uint8_t donor[32];
+    memset(donor, 0xAA, sizeof(donor));
+
+    for (uint16_t op = 0; op < TOTAL_OPERATORS; op++) {
+        const char *name = mutator_op_name(op);
+        if (!name || strcmp(name, "unknown_op") == 0)
+            FAIL("test_env2_18_operators", "Missing canonical name for operator");
+
+        for (size_t si = 0; si < sizeof(test_sizes) / sizeof(test_sizes[0]); si++) {
+            size_t sz = test_sizes[si];
+            size_t cap = sz + 16;
+            uint8_t *buf = (uint8_t *)malloc(cap);
+            memset(buf, 0x42, cap);
+            size_t out_sz = mutate_apply(op, buf, sz, donor, sizeof(donor), cap);
+            if (out_sz == 0 || out_sz > cap) {
+                free(buf);
+                FAIL("test_env2_18_operators", "mutate_apply returned out-of-bounds length");
+            }
+            free(buf);
+        }
+    }
+
+    /* Zero-length safety */
+    uint8_t dummy[4] = {0};
+    if (mutate_apply(OP_ARITH_INC_32, dummy, 0, NULL, 0, 4) != 0)
+        FAIL("test_env2_18_operators", "Zero-length buffer must return 0");
+
+    PASS("test_env2_18_operators");
+    return 0;
+}
+
+/* ---- Test 13: ENV-3 crash_only vs generalized_fault Reward Modes ------ */
+
+static int test_env3_fault_reward_modes(void)
+{
+    uint8_t bm[AFL_BITMAP_BYTES];
+    memset(bm, 0, sizeof(bm));
+
+    /* A) crash_only mode: non-crashing bug must NOT add +10.0 */
+    aggregator_t agg_co;
+    agg_init(&agg_co);
+    agg_set_reward_mode(&agg_co, AGG_REWARD_CRASH_ONLY);
+
+    afl_snapshot_t s_base = { .trace_bits = bm, .bitmap_size = AFL_BITMAP_BYTES, .saved_crashes = 0, .found_new_bug = 0 };
+    agg_compute_reward(&agg_co, &s_base);
+
+    afl_snapshot_t s_bug_only = { .trace_bits = bm, .bitmap_size = AFL_BITMAP_BYTES, .saved_crashes = 0, .found_new_bug = 1 };
+    float r_co_bug = agg_compute_reward(&agg_co, &s_bug_only);
+    if (!floats_close(r_co_bug, 0.0f, 1e-5f) || agg_co.last_found_new_bug != 1)
+        FAIL("test_env3_fault_reward_modes", "crash_only must yield 0 reward on non-crashing bug while preserving indicator");
+
+    /* B) generalized_fault mode: verify exact truth table (0, crash=10, bug=10, both=10) */
+    aggregator_t agg_gf;
+    agg_init(&agg_gf);
+    agg_set_reward_mode(&agg_gf, AGG_REWARD_GENERALIZED_FAULT);
+    agg_compute_reward(&agg_gf, &s_base);
+
+    /* Non-crashing new bug -> +10.0 */
+    float r_gf_bug = agg_compute_reward(&agg_gf, &s_bug_only);
+    if (!floats_close(r_gf_bug, 10.0f, 1e-5f))
+        FAIL("test_env3_fault_reward_modes", "generalized_fault must yield +10.0 on new non-crashing bug");
+
+    /* Saved crash only -> +10.0 */
+    afl_snapshot_t s_crash_only = { .trace_bits = bm, .bitmap_size = AFL_BITMAP_BYTES, .saved_crashes = 1, .found_new_bug = 0 };
+    float r_gf_crash = agg_compute_reward(&agg_gf, &s_crash_only);
+    if (!floats_close(r_gf_crash, 10.0f, 1e-5f))
+        FAIL("test_env3_fault_reward_modes", "generalized_fault must yield +10.0 on newly saved crash");
+
+    /* Simultaneous new crash + new bug -> at most ONE +10.0 fault bonus (not 20.0!) */
+    afl_snapshot_t s_both = { .trace_bits = bm, .bitmap_size = AFL_BITMAP_BYTES, .saved_crashes = 2, .found_new_bug = 1 };
+    float r_gf_both = agg_compute_reward(&agg_gf, &s_both);
+    if (!floats_close(r_gf_both, 10.0f, 1e-5f))
+        FAIL("test_env3_fault_reward_modes", "Simultaneous crash+bug must award single +10.0 bonus");
+
+    PASS("test_env3_fault_reward_modes");
+    return 0;
+}
+
+/* ---- Test 14: ENV-10 Strict Size String Validation -------------------- */
+
+static int test_env10_size_parser(void)
+{
+    size_t out = 0;
+    if (!mutator_parse_max_size_str(NULL, &out) || out != MUTATOR_DEFAULT_MAX_SIZE)
+        FAIL("test_env10_size_parser", "NULL should resolve to MUTATOR_DEFAULT_MAX_SIZE (1 MiB)");
+    if (!mutator_parse_max_size_str("256", &out) || out != 256)
+        FAIL("test_env10_size_parser", "Valid '256' rejected");
+    if (!mutator_parse_max_size_str("640", &out) || out != 640)
+        FAIL("test_env10_size_parser", "Valid '640' rejected");
+    if (!mutator_parse_max_size_str("1048576", &out) || out != 1048576)
+        FAIL("test_env10_size_parser", "Valid '1048576' rejected");
+
+    const char *bad_inputs[] = { "", "0", "-1", "+256", " 256", "256b", "abc", "999999999999" };
+    for (size_t i = 0; i < sizeof(bad_inputs) / sizeof(bad_inputs[0]); i++) {
+        if (mutator_parse_max_size_str(bad_inputs[i], &out) != 0)
+            FAIL("test_env10_size_parser", "Invalid size string was not rejected");
+    }
+
+    PASS("test_env10_size_parser");
+    return 0;
+}
+
+/* ---- Test 15: ENV-10 Step 7 afl_custom_fuzz() Size Policy Matrix ------ */
+
+static int test_env10_custom_fuzz_matrix(void)
+{
+    setenv("MUTATOR_DISABLE_IPC", "1", 1);
+    unsetenv("LAVA_BUG_SHM_PATH");
+
+    /* 1. Default 1 MiB LAVA-M configuration: verify 255, 256, 257, 915, 6972, 31872, 43056 B */
+    unsetenv("MUTATOR_MAX_SIZE_BYTES");
+    unsetenv("AFL_CUSTOM_MUTATOR_MAX_SIZE");
+    mutator_state_t *st_lava = afl_custom_init(NULL, 12345);
+    if (!st_lava || st_lava->configured_limit != 1048576UL)
+        FAIL("test_env10_custom_fuzz_matrix", "Default LAVA init failed or limit != 1 MiB");
+
+    const size_t lava_sizes[] = { 175, 255, 256, 257, 915, 6972, 31872, 43056 };
+    for (size_t i = 0; i < sizeof(lava_sizes) / sizeof(lava_sizes[0]); i++) {
+        size_t sz = lava_sizes[i];
+        uint8_t *in_buf = (uint8_t *)malloc(sz);
+        for (size_t b = 0; b < sz; b++)
+            in_buf[b] = (uint8_t)(b & 0xFFU);
+
+        uint8_t *out_ptr = NULL;
+        size_t mlen = afl_custom_fuzz(st_lava, in_buf, sz, &out_ptr, NULL, 0, 1048576UL);
+        if (!out_ptr || mlen == 0 || mlen > 1048576UL) {
+            free(in_buf);
+            afl_custom_deinit(st_lava);
+            FAIL("test_env10_custom_fuzz_matrix", "Eligible LAVA seed failed or truncated");
+        }
+        /* For length-preserving ops (all except OP_BLOCK_DEL=11 and OP_BLOCK_INS=12), mlen == sz */
+        if (st_lava->last_action != OP_BLOCK_DEL && st_lava->last_action != OP_BLOCK_INS && mlen != sz) {
+            free(in_buf);
+            afl_custom_deinit(st_lava);
+            FAIL("test_env10_custom_fuzz_matrix", "Length-preserving op altered seed size (silent truncation!)");
+        }
+        free(in_buf);
+    }
+
+    /* Verify AFL++ max_size < configured_limit is strictly respected */
+    uint8_t sample_500[500];
+    memset(sample_500, 0x11, sizeof(sample_500));
+    uint8_t *out_clamped = NULL;
+    size_t m_clamped = afl_custom_fuzz(st_lava, sample_500, 500, &out_clamped, NULL, 0, 300);
+    if (m_clamped != 0 || out_clamped != NULL) {
+        afl_custom_deinit(st_lava);
+        FAIL("test_env10_custom_fuzz_matrix", "Seed exceeding AFL++ max_size must be skipped cleanly");
+    }
+    afl_custom_deinit(st_lava);
+
+    /* 2. UART 640 B configuration: verify 512 and 640 accepted, 641 rejected */
+    setenv("MUTATOR_MAX_SIZE_BYTES", "640", 1);
+    mutator_state_t *st_uart = afl_custom_init(NULL, 99);
+    if (!st_uart || st_uart->configured_limit != 640UL)
+        FAIL("test_env10_custom_fuzz_matrix", "UART 640B init failed");
+    uint8_t uart_buf[641];
+    memset(uart_buf, 0x33, sizeof(uart_buf));
+    uint8_t *u_out = NULL;
+    if (afl_custom_fuzz(st_uart, uart_buf, 512, &u_out, NULL, 0, 1048576UL) == 0 || !u_out)
+        FAIL("test_env10_custom_fuzz_matrix", "UART 512B input failed");
+    if (afl_custom_fuzz(st_uart, uart_buf, 640, &u_out, NULL, 0, 1048576UL) == 0 || !u_out)
+        FAIL("test_env10_custom_fuzz_matrix", "UART 640B input failed");
+    if (afl_custom_fuzz(st_uart, uart_buf, 641, &u_out, NULL, 0, 1048576UL) != 0 || u_out != NULL)
+        FAIL("test_env10_custom_fuzz_matrix", "UART 641B input must be skipped");
+    afl_custom_deinit(st_uart);
+
+    /* 3. Modbus 256 B configuration: 256 accepted, 257 skipped WITHOUT corrupting PPO exec counter */
+    setenv("MUTATOR_MAX_SIZE_BYTES", "256", 1);
+    mutator_state_t *st_mb = afl_custom_init(NULL, 77);
+    uint8_t mb_buf[257];
+    memset(mb_buf, 0x55, sizeof(mb_buf));
+    uint8_t *mb_out = NULL;
+    if (afl_custom_fuzz(st_mb, mb_buf, 256, &mb_out, NULL, 0, 1048576UL) == 0 || !mb_out)
+        FAIL("test_env10_custom_fuzz_matrix", "Modbus 256B input failed");
+    uint64_t execs_before_skip = st_mb->agg.total_execs;
+    if (afl_custom_fuzz(st_mb, mb_buf, 257, &mb_out, NULL, 0, 1048576UL) != 0 || mb_out != NULL)
+        FAIL("test_env10_custom_fuzz_matrix", "Modbus 257B input must be rejected");
+    if (st_mb->agg.total_execs != execs_before_skip || st_mb->skipped_oversize_count != 1ULL)
+        FAIL("test_env10_custom_fuzz_matrix", "Skipped oversized seed must not advance PPO total_execs");
+    afl_custom_deinit(st_mb);
+
+    /* 4. Invalid env override must fail afl_custom_init() explicitly */
+    setenv("MUTATOR_MAX_SIZE_BYTES", "invalid_size", 1);
+    if (afl_custom_init(NULL, 1) != NULL)
+        FAIL("test_env10_custom_fuzz_matrix", "Invalid MUTATOR_MAX_SIZE_BYTES must return NULL");
+
+    unsetenv("MUTATOR_MAX_SIZE_BYTES");
+    unsetenv("MUTATOR_DISABLE_IPC");
+    PASS("test_env10_custom_fuzz_matrix");
+    return 0;
+}
+
+/* ---- Test 16: ENV-3 SHM Bug Harvesting, Oracle & Deduplication -------- */
+
+static int test_env3_shm_harvest_and_dedup(void)
+{
+    char shm_path[128], oracle_path[128], wit_dir[128], events_path[128];
+    pid_t pid = getpid();
+    snprintf(shm_path, sizeof(shm_path), "/tmp/test_lava_shm_%d.bin", (int)pid);
+    snprintf(oracle_path, sizeof(oracle_path), "/tmp/test_lava_oracle_%d.txt", (int)pid);
+    snprintf(wit_dir, sizeof(wit_dir), "/tmp/test_lava_wit_%d", (int)pid);
+    snprintf(events_path, sizeof(events_path), "/tmp/test_lava_events_%d.jsonl", (int)pid);
+
+    /* Create oracle with validated bug 235 only (bug 999 is unvalidated) */
+    FILE *ofp = fopen(oracle_path, "w");
+    fprintf(ofp, "235\n");
+    fclose(ofp);
+
+    setenv("MUTATOR_DISABLE_IPC", "1", 1);
+    setenv("LAVA_BUG_SHM_PATH", shm_path, 1);
+    setenv("LAVA_VALIDATED_BUGS_FILE", oracle_path, 1);
+    setenv("LAVA_WITNESS_DIR", wit_dir, 1);
+    setenv("LAVA_BUG_EVENTS_PATH", events_path, 1);
+    setenv("FUZZ_REWARD_MODE", "generalized_fault", 1);
+    setenv("FUZZ_TARGET_NAME", "base64", 1);
+
+    mutator_state_t *st = afl_custom_init(NULL, 42);
+    if (!st || !st->lava_shm)
+        FAIL("test_env3_shm_harvest_and_dedup", "Failed to init mutator with LAVA SHM");
+
+    uint8_t seed_buf[64];
+    memset(seed_buf, 0x61, sizeof(seed_buf));
+    uint8_t *out_ptr = NULL;
+
+    /* Mutate #1 -> simulate target triggering validated bug 235 + unvalidated bug 999 */
+    (void)afl_custom_fuzz(st, seed_buf, sizeof(seed_buf), &out_ptr, NULL, 0, 1024);
+    st->lava_shm->bug_ids[0] = 235U;
+    st->lava_shm->bug_ids[1] = 999U;
+    st->lava_shm->count      = 2U;
+
+    /* Mutate #2 -> harvests execution #1: must detect 1 new validated bug! */
+    (void)afl_custom_fuzz(st, seed_buf, sizeof(seed_buf), &out_ptr, NULL, 0, 1024);
+    if (st->agg.last_found_new_bug != 1 || st->unique_valid_bugs != 1 || st->unique_unvalid_bugs != 1)
+        FAIL("test_env3_shm_harvest_and_dedup", "First activation of bug 235 must set last_found_new_bug=1");
+
+    /* Simulate repeated trigger of SAME bug 235 on execution #2 */
+    st->lava_shm->bug_ids[0] = 235U;
+    st->lava_shm->count      = 1U;
+
+    /* Mutate #3 -> harvests execution #2: duplicate bug 235 must NOT re-trigger new-bug bonus! */
+    (void)afl_custom_fuzz(st, seed_buf, sizeof(seed_buf), &out_ptr, NULL, 0, 1024);
+    if (st->agg.last_found_new_bug != 0 || st->unique_valid_bugs != 1)
+        FAIL("test_env3_shm_harvest_and_dedup", "Repeated activation of bug 235 must yield last_found_new_bug=0");
+
+    /* Check witness file bug_235.bin exists on disk */
+    char wit_235[256], wit_999[256];
+    snprintf(wit_235, sizeof(wit_235), "%s/bug_235.bin", wit_dir);
+    snprintf(wit_999, sizeof(wit_999), "%s/bug_999.bin", wit_dir);
+    struct stat ws;
+    if (stat(wit_235, &ws) != 0 || ws.st_size <= 0)
+        FAIL("test_env3_shm_harvest_and_dedup", "Witness file bug_235.bin was not retained");
+
+    afl_custom_deinit(st);
+
+    /* Cleanup temp test artifacts */
+    unlink(shm_path);
+    unlink(oracle_path);
+    unlink(events_path);
+    unlink(wit_235);
+    unlink(wit_999);
+    rmdir(wit_dir);
+
+    unsetenv("MUTATOR_DISABLE_IPC");
+    unsetenv("LAVA_BUG_SHM_PATH");
+    unsetenv("LAVA_VALIDATED_BUGS_FILE");
+    unsetenv("LAVA_WITNESS_DIR");
+    unsetenv("LAVA_BUG_EVENTS_PATH");
+    unsetenv("FUZZ_REWARD_MODE");
+    unsetenv("FUZZ_TARGET_NAME");
+
+    PASS("test_env3_shm_harvest_and_dedup");
     return 0;
 }
 
@@ -521,10 +807,15 @@ int main(void)
     failures += test_doc1_enriched_state_blocks();
     failures += test_doc1_telemetry_and_seed_reset();
     failures += test_ppo9_mut_req_outcome_fields();
+    failures += test_env2_18_operators();
+    failures += test_env3_fault_reward_modes();
+    failures += test_env10_size_parser();
+    failures += test_env10_custom_fuzz_matrix();
+    failures += test_env3_shm_harvest_and_dedup();
 
     if (failures == 0) {
-        printf("\n[PASS] Aggregator synthetic unit tests succeeded. (%d/11)\n",
-               11 - failures);
+        printf("\n[PASS] Aggregator & Mutator unit tests succeeded. (%d/16)\n",
+               16 - failures);
         return 0;
     } else {
         fprintf(stderr, "\n[FAIL] %d test(s) failed.\n", failures);

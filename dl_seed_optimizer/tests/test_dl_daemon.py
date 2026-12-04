@@ -26,6 +26,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", ".."))
 
 from dl_seed_optimizer.config import DLConfig
 from dl_seed_optimizer.dl_daemon import BackgroundDQNWorker, DLDaemon
+from dl_seed_optimizer.replay_buffer import Transition
 from dl_seed_optimizer.trace_reader import write_trace
 from server_python.socket_server import (
     pack_dl_reward,
@@ -341,3 +342,81 @@ class TestDLDaemonIPC:
         assert worker.thread.is_alive()
         worker.stop()
         assert not worker.running
+
+    def test_generalized_fault_round_flushes_bug_without_crash(self, test_socket_path, tmp_path):
+        """ENV-3: found_new_bug=1 grants single +10 fault bonus in generalized_fault mode even with crashes=0."""
+        cfg = DLConfig(MIN_BUFFER_SIZE=10, BATCH_SIZE=4, REWARD_MODE="generalized_fault")
+        daemon = DLDaemon(config=cfg, socket_path=test_socket_path, enable_training=False)
+
+        server_thread = threading.Thread(target=daemon.serve_forever, daemon=True)
+        server_thread.start()
+        time.sleep(0.1)
+
+        tf = str(tmp_path / "bug_only.trace")
+        write_trace(tf, seed_id=77, edge_ids=np.array([10, 20, 30], dtype=np.uint16))
+
+        client = socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+        client.connect(test_socket_path)
+        client.send(pack_trace_submit(seed_id=77, trace_path=tf))
+        client.recv(1024)
+        client.send(
+            pack_dl_reward(seed_id=77, delta_edges=0, found_crash=0, found_new_bug=1, total_execs=10)
+        )
+        time.sleep(0.03)
+        client.close()
+        time.sleep(0.05)
+        daemon.stop()
+
+        assert len(daemon.trainer.buffer) == 1
+        assert daemon.trainer.buffer._buffer[0].reward == pytest.approx(10.0)
+
+    def test_background_worker_train_interval_pacing(self):
+        """ENV-3 Step 9: BackgroundDQNWorker runs once per TRAIN_INTERVAL new pushes (no tight-loop)."""
+        from dl_seed_optimizer.trainer import DQNTrainer
+
+        cfg = DLConfig(
+            BUFFER_CAPACITY=64,
+            MIN_BUFFER_SIZE=4,
+            BATCH_SIZE=2,
+            TRAIN_INTERVAL=4,
+            DEVICE="cpu",
+        )
+        trainer = DQNTrainer(cfg)
+        tokens = torch.tensor([1, 2, 3], dtype=torch.long)
+
+        def make_t(sid: int, rew: float) -> Transition:
+            return Transition(
+                seed_id=sid,
+                trace_tokens=tokens,
+                trace_len=3,
+                reward=rew,
+                next_trace_tokens=tokens,
+                next_trace_len=3,
+                done=True,
+            )
+
+        for sid in range(1, 5):
+            trainer.buffer.push(make_t(sid, 1.0))
+
+        worker = BackgroundDQNWorker(trainer)
+        try:
+            deadline = time.monotonic() + 2.0
+            while trainer.gradient_steps < 1 and time.monotonic() < deadline:
+                time.sleep(0.02)
+            assert trainer.gradient_steps == 1
+
+            # Pushing fewer than TRAIN_INTERVAL (2 < 4) must NOT trigger another step
+            trainer.buffer.push(make_t(5, 2.0))
+            trainer.buffer.push(make_t(6, 2.0))
+            time.sleep(0.15)
+            assert trainer.gradient_steps == 1
+
+            # Reaching +4 total pushes triggers the second step
+            trainer.buffer.push(make_t(7, 2.0))
+            trainer.buffer.push(make_t(8, 2.0))
+            deadline = time.monotonic() + 2.0
+            while trainer.gradient_steps < 2 and time.monotonic() < deadline:
+                time.sleep(0.02)
+            assert trainer.gradient_steps == 2
+        finally:
+            worker.stop()

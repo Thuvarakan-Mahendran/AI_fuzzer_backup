@@ -44,9 +44,17 @@ for p in [_RESEARCH_DIR, _IPC_DIR]:
 
 from ppo_scheduler.agent import PPOAgent
 from ppo_scheduler.buffer import RolloutBuffer
-from ppo_scheduler.config import PPOConfig
+from ppo_scheduler.config import (
+    DEFAULT_STATE_DIM,
+    OPERATOR_NAMES,
+    PPO_STATE_SCHEMA_VERSION,
+    VALID_REWARD_MODES,
+    PPOConfig,
+)
+from ppo_scheduler.state_preprocessor import NUM_OPERATOR_SLOTS
 from server_python.socket_server import (
     DEFAULT_SOCKET_PATH,
+    HISTORY_FLOATS,
     MSG_MUT_REQ,
     MSG_SEED_QUERY,
     TOTAL_OPERATORS,
@@ -82,25 +90,54 @@ def validate_update_metrics(metrics: Dict[str, Any]) -> None:
             raise ValueError(f"Metric '{key}' is non-finite: {val}")
 
 
-def decode_192d_state(
+def decode_state(
     coverage_vec_bytes: bytes,
     history_vec_floats: Tuple[float, ...],
     action_dim: int = TOTAL_OPERATORS,
 ) -> np.ndarray:
-    """Decode MSG_MUT_REQ binary fields into a 192-D numpy state vector."""
+    """Decode Schema v3 MSG_MUT_REQ binary fields into a 198-D numpy state vector.
+
+    history_vec[70] layout:
+      [0:18]  operator usage EMA       (state[128:146])
+      [18:36] operator success EMA     (state[146:164])
+      [36:54] last-op one-hot          (state[164:182])
+      [54:70] campaign/seed telemetry  (state[182:198])
+    """
+    if len(coverage_vec_bytes) != 16:
+        raise ValueError(f"Expected 16 coverage bytes, got {len(coverage_vec_bytes)}")
+    if len(history_vec_floats) != HISTORY_FLOATS:
+        raise ValueError(
+            f"Expected {HISTORY_FLOATS} history floats for Schema v{PPO_STATE_SCHEMA_VERSION}, "
+            f"got {len(history_vec_floats)}"
+        )
+
     cov_bits = np.unpackbits(np.frombuffer(coverage_vec_bytes, dtype=np.uint8)).astype(np.float32)
     hist = np.array(history_vec_floats, dtype=np.float32)
 
-    # Defensive check: ensure last_op slice (history[32:48]) is strictly all-zero or valid one-hot
-    last_op = hist[32:48]
+    # Last confirmed operator slice occupies history[36:54] under Schema v3
+    last_op_start = 2 * NUM_OPERATOR_SLOTS
+    last_op_end = 3 * NUM_OPERATOR_SLOTS
+    last_op = hist[last_op_start:last_op_end]
     ones = np.where(last_op == 1.0)[0]
     if not (
         np.all(last_op == 0.0)
         or (len(ones) == 1 and ones[0] < action_dim and np.sum(last_op) == 1.0)
     ):
-        hist[32:48] = 0.0
+        hist[last_op_start:last_op_end] = 0.0
 
-    return np.concatenate([cov_bits, hist])
+    state = np.concatenate([cov_bits, hist])
+    if state.shape != (DEFAULT_STATE_DIM,):
+        raise ValueError(f"Decoded state shape {state.shape} != ({DEFAULT_STATE_DIM},)")
+    return state
+
+
+def decode_192d_state(
+    coverage_vec_bytes: bytes,
+    history_vec_floats: Tuple[float, ...],
+    action_dim: int = TOTAL_OPERATORS,
+) -> np.ndarray:
+    """Compatibility alias forwarding to Schema v3 `decode_state()`."""
+    return decode_state(coverage_vec_bytes, history_vec_floats, action_dim=action_dim)
 
 
 class PPOMetricsRecorder:
@@ -206,10 +243,11 @@ class PPOMetricsRecorder:
 
 
 class ActionOutcomeMonitor:
-    """Tracks sampled vs. confirmed-executed histograms & disaggregated outcomes (PPO-9 Steps 4–6)."""
+    """Tracks sampled vs. confirmed-executed histograms & disaggregated outcomes (PPO-9 & ENV-2/3)."""
 
-    def __init__(self, action_dim: int) -> None:
+    def __init__(self, action_dim: int, reward_mode: str = "crash_only") -> None:
         self.action_dim = action_dim
+        self.reward_mode = reward_mode
         self.window_index = 0
         self.reset_interval()
 
@@ -219,6 +257,8 @@ class ActionOutcomeMonitor:
         self.reward_sums = np.zeros(self.action_dim, dtype=np.float64)
         self.new_cov_counts = np.zeros(self.action_dim, dtype=np.int64)
         self.crash_counts = np.zeros(self.action_dim, dtype=np.int64)
+        self.new_bug_counts = np.zeros(self.action_dim, dtype=np.int64)
+        self.fault_counts = np.zeros(self.action_dim, dtype=np.int64)
         self.outcome_available_counts = np.zeros(self.action_dim, dtype=np.int64)
         self.decisions_in_window = 0
 
@@ -233,6 +273,7 @@ class ActionOutcomeMonitor:
         reward: float,
         delta_edges: Optional[int],
         found_crash: Optional[int],
+        found_new_bug: Optional[int] = None,
     ) -> None:
         if not (0 <= action < self.action_dim):
             return
@@ -242,8 +283,14 @@ class ActionOutcomeMonitor:
             self.outcome_available_counts[action] += 1
             if int(delta_edges) > 0:
                 self.new_cov_counts[action] += 1
-            if int(found_crash) > 0:
+            has_crash = int(found_crash) > 0
+            has_bug = int(found_new_bug) > 0 if found_new_bug is not None else False
+            if has_crash:
                 self.crash_counts[action] += 1
+            if has_bug:
+                self.new_bug_counts[action] += 1
+            if has_crash or (self.reward_mode == "generalized_fault" and has_bug):
+                self.fault_counts[action] += 1
 
     def has_data(self) -> bool:
         return bool(self.decisions_in_window > 0 or np.any(self.executed_counts > 0))
@@ -268,8 +315,10 @@ class ActionOutcomeMonitor:
         for op_id in range(self.action_dim):
             exec_cnt = int(self.executed_counts[op_id])
             out_cnt = int(self.outcome_available_counts[op_id])
+            op_name = OPERATOR_NAMES[op_id] if op_id < len(OPERATOR_NAMES) else f"op_{op_id}"
             per_operator.append({
                 "operator_id":      op_id,
+                "operator_name":    op_name,
                 "sampled_count":    int(self.sampled_counts[op_id]),
                 "sampled_freq":     sampled_freqs[op_id],
                 "executed_count":   exec_cnt,
@@ -277,11 +326,17 @@ class ActionOutcomeMonitor:
                 "new_cov_count":    int(self.new_cov_counts[op_id]) if out_cnt > 0 else None,
                 "cov_success_rate": float(self.new_cov_counts[op_id] / out_cnt) if out_cnt > 0 else None,
                 "crash_count":      int(self.crash_counts[op_id]) if out_cnt > 0 else None,
+                "new_bug_count":    int(self.new_bug_counts[op_id]) if out_cnt > 0 else None,
+                "fault_count":      int(self.fault_counts[op_id]) if out_cnt > 0 else None,
             })
 
         record = {
             "window_id":               self.window_index,
             "flush_reason":            reason,
+            "state_schema_version":    int(agent._config.STATE_SCHEMA_VERSION),
+            "state_dim":               int(agent._config.STATE_DIM),
+            "action_dim":              self.action_dim,
+            "reward_mode":             self.reward_mode,
             "elapsed_seconds":         round(float(elapsed_sec), 3),
             "completed_ppo_updates":   agent.policy_version,
             "global_epoch":            agent.global_epoch,
@@ -422,7 +477,7 @@ def handle_client(
         agent._preprocessor.eval_mode()
         buffer = None
 
-    monitor = ActionOutcomeMonitor(config.ACTION_DIM)
+    monitor = ActionOutcomeMonitor(config.ACTION_DIM, reward_mode=config.REWARD_MODE)
 
     # Pending decision awaiting feedback on the next MSG_MUT_REQ
     last_norm_state: Optional[np.ndarray] = None
@@ -453,9 +508,10 @@ def handle_client(
                 queue_cur_changed = req["queue_cur_changed"]
                 delta_edges = req.get("delta_edges")
                 found_crash = req.get("found_crash")
+                found_new_bug = req.get("found_new_bug")
 
-                # 1. Decode current raw 192-D state
-                raw_state = decode_192d_state(
+                # 1. Decode current raw 198-D Schema v3 state
+                raw_state = decode_state(
                     req["coverage_vec"], req["history_vec"], config.ACTION_DIM
                 )
 
@@ -466,6 +522,7 @@ def handle_client(
                         reward=deferred_reward,
                         delta_edges=delta_edges,
                         found_crash=found_crash,
+                        found_new_bug=found_new_bug,
                     )
 
                     if enable_training and buffer is not None and last_norm_state is not None:
@@ -643,6 +700,13 @@ def main() -> None:
         default=300.0,
         help="Periodic checkpoint save interval in seconds (default: 300s; PPO-11)",
     )
+    parser.add_argument(
+        "--reward-mode",
+        type=str,
+        choices=list(VALID_REWARD_MODES),
+        default="crash_only",
+        help="Fault reward mode ('crash_only' or 'generalized_fault'; ENV-3)",
+    )
     parser.add_argument("--no-train", action="store_true", help="Inference-only mode (disable online training)")
     parser.add_argument("-v", "--verbose", action="store_true", help="Verbose debug logging")
     args = parser.parse_args()
@@ -657,6 +721,7 @@ def main() -> None:
 
     config = PPOConfig(
         ACTION_DIM=TOTAL_OPERATORS,
+        REWARD_MODE=args.reward_mode,
         ROLLOUT_LENGTH=128,
         ENTROPY_COEF=args.entropy_coef,
         CHECKPOINT_INTERVAL_SECONDS=args.checkpoint_interval,
@@ -684,8 +749,12 @@ def main() -> None:
             sys.exit(1)
     else:
         logger.info(
-            "Initialized fresh PPOAgent (action_dim=%d, entropy_coef=%.4f, target_kl=%.4f)",
+            "Initialized fresh PPOAgent (state_dim=%d, schema_v=%d, action_dim=%d, "
+            "reward_mode=%s, entropy_coef=%.4f, target_kl=%.4f)",
+            config.STATE_DIM,
+            config.STATE_SCHEMA_VERSION,
             config.ACTION_DIM,
+            config.REWARD_MODE,
             config.ENTROPY_COEF,
             config.TARGET_KL,
         )
