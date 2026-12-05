@@ -27,6 +27,8 @@ from __future__ import annotations
 
 import copy
 import logging
+import os
+import threading
 from typing import Dict, Optional
 
 import torch
@@ -85,6 +87,11 @@ class DQNTrainer:
         # Replay buffer — 50,000 capacity circular buffer
         self.buffer = ReplayBuffer(capacity=config.BUFFER_CAPACITY)
 
+        # Re-entrant lock serializing online_net/target_net access across
+        # main IPC scoring thread and BackgroundDQNWorker (prevents cuDNN GRU
+        # train/eval mode races and in-place Adam parameter races on CUDA/CPU).
+        self.model_lock = threading.RLock()
+
         # Counters
         self.gradient_steps: int = 0
         self.model_version: int = 0
@@ -103,86 +110,84 @@ class DQNTrainer:
             config.TARGET_SYNC,
         )
 
+    def score_tokens(self, tokens: torch.LongTensor) -> float:
+        """Thread-safe single-trace Q-value inference on online_net."""
+        with self.model_lock:
+            self.online_net.eval()
+            return self.online_net.score_single(tokens)
+
     def train_step(self) -> Optional[Dict[str, float]]:
-        """Perform one DQN gradient update from the replay buffer.
-
-        Returns None if buffer is not yet large enough to train.
-        Returns a metrics dict otherwise.
-
-        This method is called by the background training thread.
-        It is safe to call concurrently with online_net.forward() reads
-        from the main thread (PyTorch CPU tensor writes are non-corrupting).
-
-        Returns:
-            None if buffer has fewer than MIN_BUFFER_SIZE transitions.
-            Dict with keys: 'loss', 'q_mean', 'q_std', 'gradient_steps',
-                            'model_version', 'buffer_size', 'epsilon'.
-        """
+        """Perform one thread-safe DQN gradient update from the replay buffer."""
         if not self.buffer.is_ready(self.config.MIN_BUFFER_SIZE):
             return None
 
-        # Sample batch
+        # Sample and collate on CPU outside model_lock to minimize lock hold time
         batch = self.buffer.sample(self.config.BATCH_SIZE)
         data = collate_transitions(batch)
 
-        # Move to device
-        tokens = data["tokens"].to(self.device)
-        lengths = data["lengths"].to(self.device)
-        rewards = data["rewards"].to(self.device)
-        dones = data["dones"].to(self.device)
-        next_tokens = data["next_tokens"].to(self.device)
-        next_lengths = data["next_lengths"].to(self.device)
+        with self.model_lock:
+            # Move to device
+            tokens = data["tokens"].to(self.device)
+            lengths = data["lengths"].to(self.device)
+            rewards = data["rewards"].to(self.device)
+            dones = data["dones"].to(self.device)
+            next_tokens = data["next_tokens"].to(self.device)
+            next_lengths = data["next_lengths"].to(self.device)
 
-        # ── Forward pass (online network) ────────────────────────────────
-        self.online_net.train()
-        q_current = self.online_net(tokens, lengths)  # [B]
+            # ── Forward pass (online network) ────────────────────────────────
+            self.online_net.train()
+            try:
+                q_current = self.online_net(tokens, lengths)  # [B]
 
-        # ── TD target (target network, no gradient) ───────────────────────
-        with torch.no_grad():
-            q_next = self.target_net(next_tokens, next_lengths)  # [B]
-            # Q_target = r + γ * Q_next * (1 - done)
-            # If done=1 (episode boundary), future Q is masked to 0.
-            q_target = rewards + self.config.GAMMA * q_next * (1.0 - dones)
+                # ── TD target (target network, no gradient) ──────────────────
+                with torch.no_grad():
+                    q_next = self.target_net(next_tokens, next_lengths)  # [B]
+                    q_target = rewards + self.config.GAMMA * q_next * (1.0 - dones)
 
-        # ── Huber loss ────────────────────────────────────────────────────
-        loss = self.loss_fn(q_current, q_target)
+                # ── Huber loss & Backpropagation ─────────────────────────────
+                loss = self.loss_fn(q_current, q_target)
+                self.optimizer.zero_grad()
+                loss.backward()
+                torch.nn.utils.clip_grad_norm_(
+                    self.online_net.parameters(),
+                    max_norm=self.config.MAX_GRAD_NORM,
+                )
+                self.optimizer.step()
+            finally:
+                self.online_net.eval()
 
-        # ── Backpropagation ───────────────────────────────────────────────
-        self.optimizer.zero_grad()
-        loss.backward()
-        torch.nn.utils.clip_grad_norm_(
-            self.online_net.parameters(),
-            max_norm=self.config.MAX_GRAD_NORM,
-        )
-        self.optimizer.step()
+            self.gradient_steps += 1
+            if self.gradient_steps % self.config.TARGET_SYNC == 0:
+                self._sync_target_network()
 
-        self.gradient_steps += 1
-
-        # ── Target network sync ───────────────────────────────────────────
-        if self.gradient_steps % self.config.TARGET_SYNC == 0:
-            self._sync_target_network()
+            loss_val = float(loss.item())
+            q_mean_val = float(q_current.mean().item())
+            q_std_val = float(q_current.std().item())
+            grad_steps = self.gradient_steps
+            model_ver = self.model_version
+            eps_val = self.epsilon
 
         # ── Metrics ───────────────────────────────────────────────────────
-        if self.gradient_steps % self.config.LOG_INTERVAL == 0:
+        if grad_steps % self.config.LOG_INTERVAL == 0:
             logger.info(
                 "step=%d | loss=%.6f | q_mean=%.4f | model_ver=%d | "
                 "buffer=%d | ε=%.4f",
-                self.gradient_steps,
-                loss.item(),
-                q_current.mean().item(),
-                self.model_version,
+                grad_steps,
+                loss_val,
+                q_mean_val,
+                model_ver,
                 len(self.buffer),
-                self.epsilon,
+                eps_val,
             )
 
         return {
-            "loss": loss.item(),
-            "q_mean": q_current.mean().item(),
-            "q_std": q_current.std().item(),
-            "gradient_steps": float(self.gradient_steps),
-            "model_version": float(self.model_version),
+            "loss": loss_val,
+            "q_mean": q_mean_val,
+            "q_std": q_std_val,
+            "gradient_steps": float(grad_steps),
+            "model_version": float(model_ver),
             "buffer_size": float(len(self.buffer)),
-            "epsilon": self.epsilon,
+            "epsilon": eps_val,
         }
 
     def _sync_target_network(self) -> None:
@@ -214,53 +219,38 @@ class DQNTrainer:
         return self.epsilon
 
     def save_checkpoint(self, path: str) -> None:
-        """Save online network weights and trainer state to a checkpoint file.
-
-        Args:
-            path: File path for the checkpoint (.pt file).
-        """
-        import os
-        os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
-        # Note: DLConfig is not stored in the checkpoint to keep it
-        # compatible with PyTorch 2.6+ weights_only=True loading.
-        # Callers must pass the same DLConfig when loading.
-        torch.save(
-            {
-                "online_net": self.online_net.state_dict(),
-                "target_net": self.target_net.state_dict(),
-                "optimizer": self.optimizer.state_dict(),
-                "gradient_steps": self.gradient_steps,
-                "model_version": self.model_version,
-                "epsilon": self.epsilon,
-            },
-            path,
-        )
-        logger.info("Checkpoint saved to %s", path)
+        """Atomically save online/target weights and trainer state to a checkpoint file."""
+        abs_path = os.path.abspath(path)
+        os.makedirs(os.path.dirname(abs_path), exist_ok=True)
+        tmp_path = f"{abs_path}.tmp.{os.getpid()}.{threading.get_ident()}"
+        with self.model_lock:
+            payload = {
+                "online_net": copy.deepcopy(self.online_net.state_dict()),
+                "target_net": copy.deepcopy(self.target_net.state_dict()),
+                "optimizer": copy.deepcopy(self.optimizer.state_dict()),
+                "gradient_steps": int(self.gradient_steps),
+                "model_version": int(self.model_version),
+                "epsilon": float(self.epsilon),
+            }
+        torch.save(payload, tmp_path)
+        os.replace(tmp_path, abs_path)
+        logger.info("Checkpoint saved to %s (step=%d)", abs_path, payload["gradient_steps"])
 
     def load_checkpoint(self, path: str) -> None:
-        """Load weights and trainer state from a checkpoint file.
-
-        Args:
-            path: Path to the checkpoint file to load.
-
-        Raises:
-            FileNotFoundError: If checkpoint file does not exist.
-        """
-        import os
+        """Load weights and trainer state from a checkpoint file."""
         if not os.path.exists(path):
             raise FileNotFoundError(f"Checkpoint not found: {path}")
 
-        # weights_only=False: safe here since we only load our own checkpoints.
-        # PyTorch 2.6+ changed the default to weights_only=True, which
-        # breaks loading of checkpoints containing non-tensor scalars.
-        ckpt = torch.load(path, map_location=self.device, weights_only=False)
-        self.online_net.load_state_dict(ckpt["online_net"])
-        self.target_net.load_state_dict(ckpt["target_net"])
-        self.target_net.eval()
-        self.optimizer.load_state_dict(ckpt["optimizer"])
-        self.gradient_steps = ckpt.get("gradient_steps", 0)
-        self.model_version = ckpt.get("model_version", 0)
-        self.epsilon = ckpt.get("epsilon", self.config.EPSILON_START)
+        ckpt = torch.load(path, map_location=self.device, weights_only=True)
+        with self.model_lock:
+            self.online_net.load_state_dict(ckpt["online_net"])
+            self.online_net.eval()
+            self.target_net.load_state_dict(ckpt["target_net"])
+            self.target_net.eval()
+            self.optimizer.load_state_dict(ckpt["optimizer"])
+            self.gradient_steps = int(ckpt.get("gradient_steps", 0))
+            self.model_version = int(ckpt.get("model_version", 0))
+            self.epsilon = float(ckpt.get("epsilon", self.config.EPSILON_START))
         logger.info(
             "Checkpoint loaded from %s (step=%d, model_ver=%d)",
             path, self.gradient_steps, self.model_version,

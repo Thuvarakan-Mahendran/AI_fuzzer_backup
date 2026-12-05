@@ -45,11 +45,15 @@ static int do_connect(const char *path, uint32_t timeout_ms)
         return -1;
     }
 
-    /* Apply receive timeout */
+    /* Apply receive and send timeouts */
     struct timeval tv;
     tv.tv_sec  = (time_t)(timeout_ms / 1000);
     tv.tv_usec = (suseconds_t)((timeout_ms % 1000) * 1000);
     if (setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv)) < 0) {
+        close(fd);
+        return -1;
+    }
+    if (setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv)) < 0) {
         close(fd);
         return -1;
     }
@@ -198,16 +202,23 @@ int ipc_client_recv_seed_verd(ipc_client_t *client, struct seed_verdict_msg *ver
     if (!client || !client->connected || client->sock_fd < 0 || !verd)
         return 0;
 
-    ssize_t recvd = recv(client->sock_fd, verd, sizeof(*verd), 0);
+    ssize_t recvd;
+    do {
+        recvd = recv(client->sock_fd, verd, sizeof(*verd), 0);
+    } while (recvd < 0 && errno == EINTR);
+
     if (recvd <= 0) {
-        if (recvd == 0 || (recvd < 0 && (errno == ECONNRESET || errno == ENOTCONN))) {
+        if (recvd == 0 || (recvd < 0 && (errno == ECONNRESET || errno == ENOTCONN ||
+                                         errno == EAGAIN || errno == EWOULDBLOCK))) {
             handle_transport_error(client);
         }
         return 0;
     }
 
-    if (recvd != (ssize_t)sizeof(*verd) || verd->type != MSG_SEED_VERD)
+    if (recvd != (ssize_t)sizeof(*verd) || verd->type != MSG_SEED_VERD) {
+        handle_transport_error(client);
         return 0;
+    }
 
     return 1;
 }
@@ -219,7 +230,8 @@ int ipc_client_send_trace_submit(ipc_client_t *client, const struct trace_submit
 
     ssize_t sent = send(client->sock_fd, msg, sizeof(*msg), MSG_NOSIGNAL);
     if (sent != (ssize_t)sizeof(*msg)) {
-        if (sent < 0 && (errno == EPIPE || errno == ECONNRESET || errno == ENOTCONN)) {
+        if (sent < 0 && (errno == EPIPE || errno == ECONNRESET || errno == ENOTCONN ||
+                         errno == EAGAIN || errno == EWOULDBLOCK)) {
             handle_transport_error(client);
         }
         return 0;
@@ -233,16 +245,23 @@ int ipc_client_recv_trace_score(ipc_client_t *client, struct trace_score_msg *sc
     if (!client || !client->connected || client->sock_fd < 0 || !score)
         return 0;
 
-    ssize_t recvd = recv(client->sock_fd, score, sizeof(*score), 0);
+    ssize_t recvd;
+    do {
+        recvd = recv(client->sock_fd, score, sizeof(*score), 0);
+    } while (recvd < 0 && errno == EINTR);
+
     if (recvd <= 0) {
-        if (recvd == 0 || (recvd < 0 && (errno == ECONNRESET || errno == ENOTCONN))) {
+        if (recvd == 0 || (recvd < 0 && (errno == ECONNRESET || errno == ENOTCONN ||
+                                         errno == EAGAIN || errno == EWOULDBLOCK))) {
             handle_transport_error(client);
         }
         return 0;
     }
 
-    if (recvd != (ssize_t)sizeof(*score) || score->type != MSG_TRACE_SCORE)
+    if (recvd != (ssize_t)sizeof(*score) || score->type != MSG_TRACE_SCORE) {
+        handle_transport_error(client);
         return 0;
+    }
 
     return 1;
 }
@@ -254,7 +273,8 @@ int ipc_client_send_dl_reward(ipc_client_t *client, const struct dl_reward_msg *
 
     ssize_t sent = send(client->sock_fd, reward, sizeof(*reward), MSG_NOSIGNAL);
     if (sent != (ssize_t)sizeof(*reward)) {
-        if (sent < 0 && (errno == EPIPE || errno == ECONNRESET || errno == ENOTCONN)) {
+        if (sent < 0 && (errno == EPIPE || errno == ECONNRESET || errno == ENOTCONN ||
+                         errno == EAGAIN || errno == EWOULDBLOCK)) {
             handle_transport_error(client);
         }
         return 0;

@@ -148,11 +148,15 @@ class RolloutBuffer:
 
         returns = advantages + values
 
-        # Normalize advantages (§16)
+        # Normalize advantages (§16), guarding against amplifying tiny critic
+        # approximation residuals (~1e-3) to unit variance during all-zero-reward
+        # fuzzing plateaus (which otherwise triggers rapid entropy collapse).
         adv_mean = advantages.mean()
         adv_std  = advantages.std()
-        eps = 1e-8
-        advantages = (advantages - adv_mean) / (adv_std + eps)
+        if np.all(rewards == 0.0) and adv_std < 0.05:
+            advantages = np.zeros_like(advantages)
+        else:
+            advantages = (advantages - adv_mean) / max(float(adv_std), 0.1)
 
         self._advantages = torch.tensor(advantages, dtype=torch.float32)
         self._returns    = torch.tensor(returns,    dtype=torch.float32)

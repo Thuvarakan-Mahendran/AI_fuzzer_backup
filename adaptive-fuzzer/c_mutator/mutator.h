@@ -26,8 +26,12 @@
 /* Backward-compatible alias for Modbus RTU frame cap reference */
 #define MODBUS_FRAME_MAX_SIZE    256UL
 
-/* Default receive timeout (ms) for synchronous PPO updates */
+/* Default receive timeout (ms) for synchronous PPO & DL IPC */
 #define PPO_IPC_TIMEOUT_MS       10000U
+#define DL_IPC_TIMEOUT_MS        5000U
+
+/* Ring buffer capacity for continuous DL energy z-score scaling (DL-4) */
+#define DL_ENERGY_RING_CAP       128U
 
 /* Maximum supported LAVA bug ID for O(1) bitset lookup (1,000,000 bits = 125 KB) */
 #define LAVA_MAX_BUG_ID          1000000U
@@ -52,9 +56,13 @@ typedef struct {
     uint64_t       skipped_oversize_count; /* Count of inputs rejected > effective_max     */
     uint64_t       skipped_empty_count;    /* Count of empty/zero-cap inputs skipped       */
 
-    /* Action attribution tracking */
+    /* Action attribution & continuous DL energy scaling */
     uint16_t       last_action;        /* Last scheduled and applied operator ID           */
     uint8_t        has_pending_action; /* 1 once >= 1 mutation scheduled & awaiting harvest*/
+    float          dl_q_ring[DL_ENERGY_RING_CAP];
+    uint32_t       dl_q_count;
+    uint32_t       dl_q_pos;
+    float          last_energy_scale;  /* Active DL energy multiplier in [0.2, 4.0]        */
 
     /* ENV-3: Shared-memory LAVA bug-event channel, oracle & deduplication */
     lava_bug_shm_t *lava_shm;          /* Mapped MAP_SHARED bug-event channel (or NULL)    */
@@ -88,6 +96,8 @@ uint8_t afl_custom_queue_new_entry(mutator_state_t *data,
                                    const uint8_t *filename_orig_queue);
 
 uint8_t afl_custom_queue_get(mutator_state_t *data, const uint8_t *filename);
+
+uint32_t afl_custom_fuzz_count(mutator_state_t *data, const uint8_t *buf, size_t buf_size);
 
 size_t afl_custom_fuzz(mutator_state_t *data, uint8_t *buf, size_t buf_size,
                        uint8_t **out_buf, uint8_t *add_buf,

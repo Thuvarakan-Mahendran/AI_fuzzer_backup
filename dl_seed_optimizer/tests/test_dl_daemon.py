@@ -420,3 +420,54 @@ class TestDLDaemonIPC:
             assert trainer.gradient_steps == 2
         finally:
             worker.stop()
+
+    def test_concurrent_scoring_and_training_thread_safety_and_periodic_ckpt(self, tmp_path):
+        """Verify concurrent score_tokens() + train_step() lock safety, periodic ckpt retention, and idempotent stop()."""
+        cfg = DLConfig(
+            BUFFER_CAPACITY=128,
+            MIN_BUFFER_SIZE=4,
+            BATCH_SIZE=4,
+            TRAIN_INTERVAL=1,
+            CHECKPOINT_INTERVAL_SECONDS=1e-6,
+            CHECKPOINT_RETENTION_COUNT=2,
+            MAX_CACHED_SEED_TRACES=5,
+            DEVICE="cpu",
+        )
+        ckpt_file = str(tmp_path / "dl_ckpts" / "dl_final.pt")
+        daemon = DLDaemon(
+            config=cfg,
+            socket_path=str(tmp_path / "conc.sock"),
+            enable_training=True,
+            checkpoint_path=ckpt_file,
+        )
+        try:
+            tokens = torch.tensor([1, 5, 9, 12], dtype=torch.long)
+            for sid in range(1, 10):
+                daemon.trainer.buffer.push(
+                    Transition(
+                        seed_id=sid,
+                        trace_tokens=tokens,
+                        trace_len=4,
+                        reward=float(sid),
+                        next_trace_tokens=tokens,
+                        next_trace_len=4,
+                        done=True,
+                    )
+                )
+            for sid in range(20):
+                q = daemon.score_trace(sid + 100, np.array([1, 2, 3, sid + 1], dtype=np.uint16))
+                assert np.isfinite(q)
+
+            deadline = time.monotonic() + 5.0
+            while daemon.trainer.gradient_steps < 3 and time.monotonic() < deadline:
+                time.sleep(0.02)
+            assert daemon.trainer.gradient_steps >= 3
+        finally:
+            daemon.stop()
+            daemon.stop()  # Idempotent second call must not fail or rewrite
+
+        saved = sorted(os.listdir(tmp_path / "dl_ckpts"))
+        assert "dl_final.pt" in saved
+        assert "dl_latest.pt" in saved
+        step_files = [f for f in saved if f.startswith("dl_step_")]
+        assert 1 <= len(step_files) <= 2

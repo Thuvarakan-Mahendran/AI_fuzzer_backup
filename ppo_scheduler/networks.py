@@ -57,16 +57,19 @@ class Actor(nn.Module):
         # Smaller gain on the output layer → initial policy close to uniform
         nn.init.orthogonal_(self.net[-1].weight, gain=0.01)
 
+    LOGIT_BOUND: float = 3.5
+
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        """Return action logits.
+        """Return smoothly bounded action logits to prevent irreversible operator starvation.
 
         Args:
-            x: Tensor of shape (batch, 192) or (192,).
+            x: Tensor of shape (batch, 198) or (198,).
 
         Returns:
             Tensor of shape (batch, ACTION_DIM) or (ACTION_DIM,).
         """
-        return self.net(x)
+        raw = self.net(x)
+        return self.LOGIT_BOUND * torch.tanh(raw / self.LOGIT_BOUND)
 
     def get_distribution(self, x: torch.Tensor) -> Categorical:
         """Build a Categorical distribution from state tensor.

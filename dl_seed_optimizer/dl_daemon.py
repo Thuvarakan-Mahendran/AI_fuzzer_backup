@@ -19,9 +19,11 @@ Architecture:
 from __future__ import annotations
 
 import argparse
+from collections import OrderedDict
 import logging
 import os
 import signal
+import socket
 import sys
 import threading
 import time
@@ -111,14 +113,46 @@ class ActiveSeedRound:
 class BackgroundDQNWorker:
     """Asynchronous background worker paced by DLConfig.TRAIN_INTERVAL new transitions."""
 
-    def __init__(self, trainer: DQNTrainer, on_sync_callback: Optional[Any] = None) -> None:
+    def __init__(
+        self,
+        trainer: DQNTrainer,
+        on_sync_callback: Optional[Any] = None,
+        checkpoint_path: str = "",
+    ) -> None:
         self.trainer = trainer
         self.on_sync_callback = on_sync_callback
+        self.checkpoint_path = checkpoint_path
         self.running = True
         self._last_model_version = trainer.model_version
         self._last_trained_pushed = 0
+        self._last_ckpt_mono = time.monotonic()
+        self._versioned_ckpts: List[str] = []
         self.thread = threading.Thread(target=self._worker_loop, daemon=True)
         self.thread.start()
+
+    def _maybe_save_periodic(self) -> None:
+        if not self.checkpoint_path:
+            return
+        interval = float(getattr(self.trainer.config, "CHECKPOINT_INTERVAL_SECONDS", 300.0))
+        retention = max(1, int(getattr(self.trainer.config, "CHECKPOINT_RETENTION_COUNT", 3)))
+        now = time.monotonic()
+        if (now - self._last_ckpt_mono) < interval:
+            return
+        self._last_ckpt_mono = now
+        ckpt_dir = os.path.dirname(os.path.abspath(self.checkpoint_path))
+        latest_path = os.path.join(ckpt_dir, "dl_latest.pt")
+        step_path = os.path.join(ckpt_dir, f"dl_step_{self.trainer.gradient_steps:06d}.pt")
+        self.trainer.save_checkpoint(latest_path)
+        self.trainer.save_checkpoint(step_path)
+        if step_path not in self._versioned_ckpts:
+            self._versioned_ckpts.append(step_path)
+        while len(self._versioned_ckpts) > retention:
+            old = self._versioned_ckpts.pop(0)
+            try:
+                if os.path.exists(old):
+                    os.remove(old)
+            except OSError:
+                pass
 
     def _worker_loop(self) -> None:
         interval = max(1, int(getattr(self.trainer.config, "TRAIN_INTERVAL", 4)))
@@ -137,6 +171,7 @@ class BackgroundDQNWorker:
                             self._last_model_version = self.trainer.model_version
                             if self.on_sync_callback:
                                 self.on_sync_callback()
+                        self._maybe_save_periodic()
                         time.sleep(0.001)
                         continue
                 time.sleep(0.02)
@@ -176,8 +211,9 @@ class DLDaemon:
         self.recent_q_values: List[float] = []
         self.ranking_lock = threading.Lock()
 
-        # Seed trace memory for replay transitions: seed_id -> (tokens, length)
-        self.seed_traces: Dict[int, Tuple[torch.LongTensor, int]] = {}
+        # Bounded LRU seed trace memory for replay transitions: seed_id -> (tokens, length)
+        self.seed_traces: OrderedDict[int, Tuple[torch.LongTensor, int]] = OrderedDict()
+        self.max_seed_traces: int = int(getattr(self.config, "MAX_CACHED_SEED_TRACES", 10_000))
         self.last_seed_id: Optional[int] = None
         self.seed_traces_lock = threading.Lock()
 
@@ -186,31 +222,35 @@ class DLDaemon:
         self.prev_round: Optional[ActiveSeedRound] = None
         self.active_round_lock = threading.Lock()
 
-        # IPC Server
+        # IPC Server & idempotent shutdown guard
         self.server = IPCServer(socket_path=self.socket_path)
         self.running = False
+        self._stop_lock = threading.Lock()
+        self._stopped = False
 
         # Load checkpoint if provided
         if self.checkpoint_path and os.path.exists(self.checkpoint_path):
             logger.info("Loading checkpoint from %s", self.checkpoint_path)
             self.trainer.load_checkpoint(self.checkpoint_path)
 
+        # Warm up neural network BEFORE starting background worker to avoid init race
+        self._warmup()
+
         # Background trainer
         self.worker: Optional[BackgroundDQNWorker] = None
         if self.enable_training:
             self.worker = BackgroundDQNWorker(
-                self.trainer, on_sync_callback=self._on_target_sync
+                self.trainer,
+                on_sync_callback=self._on_target_sync,
+                checkpoint_path=self.checkpoint_path,
             )
             logger.info("Asynchronous DQN live training enabled.")
-
-        # Warm up neural network
-        self._warmup()
 
     def _warmup(self) -> None:
         """Warm up the neural network so the first query runs with zero JIT lag."""
         dummy_tokens = torch.randint(1, 100, (1, 16), dtype=torch.long, device=self.trainer.device)
         dummy_lens = torch.tensor([16], dtype=torch.long, device=self.trainer.device)
-        with torch.no_grad():
+        with self.trainer.model_lock, torch.no_grad():
             self.trainer.online_net.eval()
             _ = self.trainer.online_net(dummy_tokens, dummy_lens)
         logger.info("SeedQNetwork warmed up.")
@@ -335,9 +375,7 @@ class DLDaemon:
             q_val = 0.0
         else:
             tokens = tokenize_fixed(edges)
-            with torch.no_grad():
-                self.trainer.online_net.eval()
-                q_val = self.trainer.online_net.score_single(tokens)
+            q_val = self.trainer.score_tokens(tokens)
 
         with self.cache_lock:
             self.q_cache[seed_id] = (q_val, now, curr_step)
@@ -345,14 +383,22 @@ class DLDaemon:
         return q_val
 
     def handle_client(self, conn: Any) -> None:
-        """Handle IPC connection with non-blocking message processing."""
+        """Handle IPC connection with bounded-timeout message processing."""
         n_queries = 0
         n_rewards = 0
+
+        if hasattr(conn, "settimeout"):
+            try:
+                conn.settimeout(0.5)
+            except OSError:
+                pass
 
         try:
             while self.running:
                 try:
                     data = conn.recv(4096)
+                except socket.timeout:
+                    continue
                 except OSError:
                     break
 
@@ -387,12 +433,14 @@ class DLDaemon:
                         conn.send(resp)
                         continue
 
-                    # Store valid non-empty trace for potential replay transition
+                    # Store valid non-empty trace for potential replay transition (bounded LRU)
                     tokens = tokenize_fixed(edges)
                     trace_len = len(edges)
                     with self.seed_traces_lock:
                         self.seed_traces[seed_id] = (tokens, trace_len)
-                        prev_seed = self.last_seed_id
+                        self.seed_traces.move_to_end(seed_id)
+                        while len(self.seed_traces) > self.max_seed_traces:
+                            self.seed_traces.popitem(last=False)
                         self.last_seed_id = seed_id
 
                     # Manage episodic active seed round (DL-7 Option C)
@@ -419,9 +467,14 @@ class DLDaemon:
                                 seed_id, tokens, trace_len, reward_mode=self.config.REWARD_MODE
                             )
 
-                    # Inference scoring
+                    # Inference scoring & continuous energy telemetry
                     q_val = self.score_trace(seed_id, edges)
                     verdict = self.should_accept(q_val)
+                    energy_scale = self.compute_energy_scale(q_val)
+                    logger.debug(
+                        "Scored seed %d (len=%d): Q=%.4f accept=%d energy=%.2fx",
+                        seed_id, trace_len, q_val, verdict, energy_scale,
+                    )
 
                     # Immediate response
                     resp = pack_trace_score(q_val, verdict)
@@ -496,8 +549,12 @@ class DLDaemon:
             self.stop()
 
     def stop(self) -> None:
-        """Clean shutdown."""
+        """Idempotent clean shutdown."""
         self.running = False
+        with self._stop_lock:
+            if self._stopped:
+                return
+            self._stopped = True
         self._flush_all_rounds()
         if self.worker:
             self.worker.stop()
@@ -539,9 +596,8 @@ def main() -> None:
     )
 
     def _shutdown(signum, frame):
-        logger.info("Caught signal %d; shutting down cleanly...", signum)
-        daemon.stop()
-        sys.exit(0)
+        logger.info("Caught signal %d; requesting orderly shutdown...", signum)
+        daemon.running = False
 
     signal.signal(signal.SIGINT, _shutdown)
     signal.signal(signal.SIGTERM, _shutdown)

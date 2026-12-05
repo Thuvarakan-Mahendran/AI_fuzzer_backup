@@ -39,7 +39,7 @@ TARGET="base64"
 DURATION="43200"
 OUT_DIR=""
 MODE="adaptive"
-REWARD_MODE="crash_only"
+REWARD_MODE=""
 SANITIZER="asan"
 MAX_SIZE_OVERRIDE=""
 PYTHON_BIN="${PYTHON_BIN:-python3}"
@@ -122,14 +122,6 @@ case "$MODE" in
         ;;
 esac
 
-case "$REWARD_MODE" in
-    crash_only|generalized_fault) ;;
-    *)
-        echo "[ERROR] Invalid --reward-mode '$REWARD_MODE' (expected: crash_only, generalized_fault)" >&2
-        exit 2
-        ;;
-esac
-
 case "$SANITIZER" in
     asan|none) ;;
     *)
@@ -206,6 +198,25 @@ case "$TARGET" in
 esac
 
 MAX_SIZE_BYTES="${MAX_SIZE_OVERRIDE:-$DEFAULT_MAX_SIZE}"
+
+# Auto-default REWARD_MODE when not explicitly provided on CLI:
+# LAVA-M adaptive/random runs default to 'generalized_fault' so non-crashing
+# validated LAVA bug activations receive +10.0 RL/DL credit out of the box.
+if [[ -z "$REWARD_MODE" ]]; then
+    if [[ "$IS_LAVA" == "1" && "$MODE" != "stock_afl" ]]; then
+        REWARD_MODE="generalized_fault"
+    else
+        REWARD_MODE="crash_only"
+    fi
+fi
+
+case "$REWARD_MODE" in
+    crash_only|generalized_fault) ;;
+    *)
+        echo "[ERROR] Invalid --reward-mode '$REWARD_MODE' (expected: crash_only, generalized_fault)" >&2
+        exit 2
+        ;;
+esac
 
 # Resolve instrumented local AFLplusplus binary (ENV-4)
 AFL_FUZZ_BIN="${RESEARCH_DIR}/AFLplusplus/afl-fuzz"
@@ -338,6 +349,11 @@ fi
 
 # Start daemons only in adaptive mode
 if [[ "$MODE" == "adaptive" ]]; then
+    if ! "$PYTHON_BIN" -c "import numpy, torch" >/dev/null 2>&1; then
+        echo "[ERROR] Python interpreter '$PYTHON_BIN' is missing required 'numpy' or 'torch' packages for adaptive mode." >&2
+        exit 1
+    fi
+
     export AI_BRIDGE_SOCK="$AI_SOCK"
     export DL_BRIDGE_SOCK="$DL_SOCK"
     unset MUTATOR_DISABLE_IPC || true
@@ -366,7 +382,7 @@ if [[ "$MODE" == "adaptive" ]]; then
     DL_PID=$!
 
     echo "[3/4] Waiting for IPC bridge sockets..."
-    MAX_WAIT=20
+    MAX_WAIT=40
     WAITED=0
     while [[ $WAITED -lt $MAX_WAIT ]]; do
         if [[ -S "$AI_SOCK" ]] && [[ -S "$DL_SOCK" ]]; then

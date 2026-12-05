@@ -165,6 +165,15 @@ class DLConfig:
     CHECKPOINT_DIR: str = "dl_checkpoints"
     """Directory for saving/loading model checkpoints."""
 
+    CHECKPOINT_INTERVAL_SECONDS: float = 300.0
+    """Periodic checkpoint save interval in seconds during live daemon runs."""
+
+    CHECKPOINT_RETENTION_COUNT: int = 3
+    """Number of versioned periodic checkpoints retained alongside dl_latest.pt."""
+
+    MAX_CACHED_SEED_TRACES: int = 10_000
+    """Bounded LRU cap on in-memory seed traces stored by DLDaemon."""
+
     LOG_INTERVAL: int = 100
     """Log training statistics every N gradient steps."""
 

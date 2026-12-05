@@ -88,3 +88,13 @@ def test_gae_positive_reward_yields_positive_raw_advantage():
     # After normalization the first advantage should still be positive (largest raw)
     adv = buf._advantages.numpy()
     assert adv[0] > 0, f"Expected positive normalized advantage for large reward, got {adv[0]}"
+
+
+def test_gae_zero_rewards_noisy_critic_does_not_amplify_noise():
+    """All-zero rewards with tiny critic noise must zero advantages (no 500x noise amplification)."""
+    cfg = PPOConfig(ACTION_DIM=18, ROLLOUT_LENGTH=8)
+    noisy_values = [0.001, -0.002, 0.0015, -0.0005, 0.002, -0.001, 0.0, 0.001]
+    buf = build_buffer_with_rewards(cfg, rewards=[0.0] * 8, values=noisy_values)
+    buf.compute_returns_and_advantages(0.0, gamma=cfg.GAMMA, gae_lambda=cfg.GAE_LAMBDA)
+    adv = buf._advantages.numpy()
+    assert np.allclose(adv, 0.0), f"Expected zero advantages on noisy zero-reward plateau, got {adv}"

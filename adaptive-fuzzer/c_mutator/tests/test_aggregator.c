@@ -790,6 +790,35 @@ static int test_env3_shm_harvest_and_dedup(void)
     return 0;
 }
 
+/* ---- Test 17: DL-4 Continuous Energy afl_custom_fuzz_count Hook ------- */
+
+static int test_dl_energy_fuzz_count(void)
+{
+    setenv("MUTATOR_DISABLE_IPC", "1", 1);
+    unsetenv("LAVA_BUG_SHM_PATH");
+
+    afl_state_t fake_afl;
+    memset(&fake_afl, 0, sizeof(fake_afl));
+    fake_afl.stage_max = 200U;
+
+    mutator_state_t *st = afl_custom_init(&fake_afl, 99);
+    if (!st)
+        FAIL("test_dl_energy_fuzz_count", "afl_custom_init failed");
+
+    /* Without DL IPC connected (e.g. random mode), stage_max passes through unchanged */
+    uint8_t dummy[8] = {0};
+    uint32_t cnt = afl_custom_fuzz_count(st, dummy, sizeof(dummy));
+    if (cnt != 200U) {
+        afl_custom_deinit(st);
+        FAIL("test_dl_energy_fuzz_count", "Disconnected DL IPC must preserve base stage_max=200");
+    }
+
+    afl_custom_deinit(st);
+    unsetenv("MUTATOR_DISABLE_IPC");
+    PASS("test_dl_energy_fuzz_count");
+    return 0;
+}
+
 /* ---- Main ------------------------------------------------------------- */
 
 int main(void)
@@ -812,10 +841,11 @@ int main(void)
     failures += test_env10_size_parser();
     failures += test_env10_custom_fuzz_matrix();
     failures += test_env3_shm_harvest_and_dedup();
+    failures += test_dl_energy_fuzz_count();
 
     if (failures == 0) {
-        printf("\n[PASS] Aggregator & Mutator unit tests succeeded. (%d/16)\n",
-               16 - failures);
+        printf("\n[PASS] Aggregator & Mutator unit tests succeeded. (%d/17)\n",
+               17 - failures);
         return 0;
     } else {
         fprintf(stderr, "\n[FAIL] %d test(s) failed.\n", failures);

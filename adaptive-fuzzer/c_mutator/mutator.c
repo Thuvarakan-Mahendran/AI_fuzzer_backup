@@ -18,6 +18,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -337,6 +338,44 @@ static uint16_t fallback_action(void)
     return (uint16_t)((unsigned)rand() % TOTAL_OPERATORS);
 }
 
+/* Compute DL-4 continuous energy multiplier in [0.2, 4.0] from running Q z-scores */
+static float update_dl_energy_scale(mutator_state_t *state, float q_val)
+{
+    if (!state || !isfinite(q_val))
+        return 1.0f;
+
+    state->dl_q_ring[state->dl_q_pos] = q_val;
+    state->dl_q_pos = (state->dl_q_pos + 1U) % DL_ENERGY_RING_CAP;
+    if (state->dl_q_count < DL_ENERGY_RING_CAP)
+        state->dl_q_count++;
+
+    if (state->dl_q_count < 10U) {
+        state->last_energy_scale = 1.0f;
+        return 1.0f;
+    }
+
+    double sum = 0.0;
+    for (uint32_t i = 0; i < state->dl_q_count; i++)
+        sum += (double)state->dl_q_ring[i];
+    double mean = sum / (double)state->dl_q_count;
+
+    double var_sum = 0.0;
+    for (uint32_t i = 0; i < state->dl_q_count; i++) {
+        double d = (double)state->dl_q_ring[i] - mean;
+        var_sum += d * d;
+    }
+    double std_dev = sqrt(var_sum / (double)state->dl_q_count);
+    double z = ((double)q_val - mean) / (std_dev + 1e-6);
+    double scale = 1.0 + 0.5 * z;
+    if (scale < 0.2)
+        scale = 0.2;
+    else if (scale > 4.0)
+        scale = 4.0;
+
+    state->last_energy_scale = (float)scale;
+    return state->last_energy_scale;
+}
+
 static uint16_t select_next_action(mutator_state_t *state)
 {
     afl_snapshot_t snap;
@@ -375,17 +414,22 @@ static uint16_t select_next_action(mutator_state_t *state)
         agg_update_history(&state->agg, state->last_action);
     }
 
-    /* Send real-time reward feedback to DL daemon if connected (only after >= 1 real op) */
+    /* Send non-zero yield / fault reward feedback to DL daemon if connected
+     * (avoids 2M-3M redundant all-zero datagrams/hour while keeping exact round totals) */
     if (state->has_pending_action && state->dl_ipc && ipc_client_is_connected(state->dl_ipc)) {
-        struct dl_reward_msg dl_rew;
-        memset(&dl_rew, 0, sizeof(dl_rew));
-        dl_rew.type          = MSG_DL_REWARD;
-        dl_rew.seed_id       = state->agg.last_fuzzed_entry;
-        dl_rew.delta_edges   = state->agg.last_delta_cov;
-        dl_rew.found_crash   = state->agg.last_found_crash;
-        dl_rew.found_new_bug = state->agg.last_found_new_bug;
-        dl_rew.total_execs   = (uint32_t)state->agg.total_execs;
-        ipc_client_send_dl_reward(state->dl_ipc, &dl_rew);
+        if (state->agg.last_delta_cov > 0U ||
+            state->agg.last_found_crash > 0U ||
+            state->agg.last_found_new_bug > 0U) {
+            struct dl_reward_msg dl_rew;
+            memset(&dl_rew, 0, sizeof(dl_rew));
+            dl_rew.type          = MSG_DL_REWARD;
+            dl_rew.seed_id       = state->agg.last_fuzzed_entry;
+            dl_rew.delta_edges   = state->agg.last_delta_cov;
+            dl_rew.found_crash   = state->agg.last_found_crash;
+            dl_rew.found_new_bug = state->agg.last_found_new_bug;
+            dl_rew.total_execs   = (uint32_t)state->agg.total_execs;
+            ipc_client_send_dl_reward(state->dl_ipc, &dl_rew);
+        }
     }
 
     /* Assemble 308-byte Schema v3 request message */
@@ -510,16 +554,26 @@ mutator_state_t *afl_custom_init(afl_state_t *afl, unsigned int seed)
                     ppo_sock, ppo_timeout_ms, state->configured_limit);
         }
 
-        state->dl_ipc = ipc_client_init(dl_sock, 100, 5);
+        uint32_t dl_timeout_ms = DL_IPC_TIMEOUT_MS;
+        const char *dl_timeout_env = getenv("DL_IPC_TIMEOUT_MS");
+        if (dl_timeout_env) {
+            unsigned long parsed_dl = strtoul(dl_timeout_env, NULL, 10);
+            if (parsed_dl > 0 && parsed_dl <= 600000UL)
+                dl_timeout_ms = (uint32_t)parsed_dl;
+        }
+
+        state->dl_ipc = ipc_client_init(dl_sock, dl_timeout_ms, 5);
         if (!ipc_client_is_connected(state->dl_ipc)) {
             fprintf(stderr, "[mutator] dl daemon not found — running in fallback mode\n");
         } else {
-            fprintf(stderr, "[mutator] connected to dl daemon at %s\n", dl_sock);
+            fprintf(stderr, "[mutator] connected to dl daemon at %s (timeout=%ums)\n",
+                    dl_sock, dl_timeout_ms);
         }
     }
 
     state->last_action        = 0;
     state->has_pending_action = 0;
+    state->last_energy_scale  = 1.0f;
 
     return state;
 }
@@ -567,6 +621,8 @@ uint8_t afl_custom_queue_get(mutator_state_t *data, const uint8_t *filename)
     if (!data || !data->afl)
         return 1;
 
+    data->last_energy_scale = 1.0f;
+
     if (data->dl_ipc && ipc_client_is_connected(data->dl_ipc)) {
         uint32_t seed_id = data->afl->current_entry;
 
@@ -574,6 +630,16 @@ uint8_t afl_custom_queue_get(mutator_state_t *data, const uint8_t *filename)
         snprintf(trace_path, sizeof(trace_path), "%s/%u.trace", TRACE_DIR, seed_id);
 
         struct stat st;
+        if (stat(trace_path, &st) != 0 && data->afl->fsrv.trace_bits) {
+            size_t map_sz = data->afl->fsrv.map_size
+                            ? (size_t)data->afl->fsrv.map_size
+                            : AFL_BITMAP_BYTES;
+            trace_begin(&data->trace_buf, seed_id);
+            if (trace_extract_from_bitmap(&data->trace_buf, data->afl->fsrv.trace_bits, map_sz) > 0) {
+                trace_flush(&data->trace_buf, trace_path, sizeof(trace_path));
+            }
+        }
+
         if (stat(trace_path, &st) == 0 && st.st_size >= (off_t)(2 * sizeof(uint32_t))) {
             struct trace_submit_msg sub_msg;
             memset(&sub_msg, 0, sizeof(sub_msg));
@@ -586,6 +652,7 @@ uint8_t afl_custom_queue_get(mutator_state_t *data, const uint8_t *filename)
 
             if (ipc_client_send_trace_submit(data->dl_ipc, &sub_msg) &&
                 ipc_client_recv_trace_score(data->dl_ipc, &score_msg)) {
+                (void)update_dl_energy_scale(data, score_msg.q_value);
                 return score_msg.accept;
             }
         } else {
@@ -613,6 +680,26 @@ uint8_t afl_custom_queue_get(mutator_state_t *data, const uint8_t *filename)
     }
 
     return 1;
+}
+
+uint32_t afl_custom_fuzz_count(mutator_state_t *data, const uint8_t *buf, size_t buf_size)
+{
+    (void)buf;
+    (void)buf_size;
+
+    if (!data || !data->afl)
+        return 256U;
+
+    uint32_t base_max = data->afl->stage_max ? data->afl->stage_max : 256U;
+    if (!data->dl_ipc || !ipc_client_is_connected(data->dl_ipc))
+        return base_max;
+
+    double scaled = (double)base_max * (double)data->last_energy_scale;
+    if (scaled < 16.0)
+        scaled = 16.0;
+    else if (scaled > 4096.0)
+        scaled = 4096.0;
+    return (uint32_t)scaled;
 }
 
 size_t afl_custom_fuzz(mutator_state_t *data, uint8_t *buf, size_t buf_size,
