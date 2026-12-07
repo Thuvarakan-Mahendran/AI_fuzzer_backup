@@ -821,11 +821,40 @@ static int test_dl_energy_fuzz_count(void)
 
 /* ---- Main ------------------------------------------------------------- */
 
+static int test_path_novelty_bonus(void)
+{
+    setenv("PPO_PATH_BONUS", "0.1", 1);
+    aggregator_t agg;
+    agg_init(&agg);
+    uint8_t bm[AFL_BITMAP_BYTES];
+    memset(bm, 0, sizeof(bm));
+    bm[5] = 1;
+    afl_snapshot_t snap = { .trace_bits = bm, .bitmap_size = AFL_BITMAP_BYTES };
+    (void)agg_compute_reward(&agg, &snap);          /* first sight: novel cov */
+    bm[900] = 1;                                    /* fresh path hash, no new... */
+    bm[900] = 0; bm[5] = 3;                         /* distinct hit-count path */
+    (void)agg_compute_reward(&agg, &snap);
+    float r1 = agg_compute_reward(&agg, &snap);     /* 2nd visit */
+    float r2 = agg_compute_reward(&agg, &snap);     /* 3rd visit */
+    if (!(r1 > 0.0f && r1 <= 0.1f && r2 < r1))
+        FAIL("test_path_novelty_bonus", "bonus must be positive, bounded, and decay with revisits");
+    setenv("PPO_PATH_BONUS", "0", 1);
+    float r3 = agg_compute_reward(&agg, &snap);
+    if (!floats_close(r3, 0.0f, 1e-6f))
+        FAIL("test_path_novelty_bonus", "PPO_PATH_BONUS=0 must disable the bonus");
+    PASS("test_path_novelty_bonus");
+    return 0;
+}
+
 int main(void)
 {
     int failures = 0;
 
+    setenv("PPO_PATH_BONUS", "0", 1);  /* legacy tests assert exact Eq.1 rewards */
+
     failures += test_zero_reward();
+    failures += test_path_novelty_bonus();
+    setenv("PPO_PATH_BONUS", "0", 1);
     failures += test_crash_novelty_reward();
     failures += test_fold_nonzero();
     failures += test_no_double_count();

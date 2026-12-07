@@ -1,0 +1,17 @@
+/home/captainalan2/.local/lib/python3.10/site-packages/torch/cuda/__init__.py:187: UserWarning: CUDA initialization: Unexpected error from cudaGetDeviceCount(). Did you run some cuda functions before calling NumCudaDevices() that might have already set an error? Error 804: forward compatibility was attempted on non supported HW (Triggered internally at /pytorch/c10/cuda/CUDAFunctions.cpp:119.)
+  return torch._C._cuda_getDeviceCount() > 0
+[dl_daemon 11:04:24] INFO: DQNTrainer initialized on cpu | lr=0.0010 | γ=0.950 | buffer_cap=50000 | batch=32 | target_sync=1000
+[dl_daemon 11:04:24] INFO: SeedQNetwork warmed up.
+[dl_daemon 11:04:24] INFO: Asynchronous DQN live training enabled.
+[dl_daemon 11:04:24] INFO: IPCServer listening on /tmp/afl_dl_bridge_20261206_110420_1631915.sock
+[dl_daemon 11:04:24] INFO: DLDaemon listening on /tmp/afl_dl_bridge_20261206_110420_1631915.sock
+[dl_daemon 11:04:25] INFO: AFL++ instance connected to DL bridge.
+[dl_daemon 11:05:32] INFO: DQN status: buffer=66/64 (pushed=66) | gradient_steps=64 | model_version=0
+[dl_daemon 11:06:32] INFO: DQN status: buffer=83/64 (pushed=83) | gradient_steps=80 | model_version=0
+[dl_daemon 11:07:00] INFO: step=100 | loss=6.803152 | q_mean=0.2799 | model_ver=0 | buffer=100 | ε=0.1000
+[dl_daemon 11:07:32] INFO: DQN status: buffer=117/64 (pushed=117) | gradient_steps=116 | model_version=0
+[dl_daemon 11:08:25] INFO: Client session ended. Handled 652 trace queries, 62 rewards.
+[dl_daemon 11:08:26] INFO: Caught signal 15; requesting orderly shutdown...
+[dl_daemon 11:08:26] INFO: Checkpoint saved to /tmp/claude-1000/s/844189763867/scratchpad/c_adaptive/checkpoints/dl_final.pt (step=144)
+[dl_daemon 11:08:26] INFO: IPCServer closed.
+[dl_daemon 11:08:26] INFO: DLDaemon stopped cleanly.

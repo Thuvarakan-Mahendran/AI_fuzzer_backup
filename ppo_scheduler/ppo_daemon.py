@@ -694,6 +694,12 @@ def main() -> None:
         default=0.01,
         help="Entropy bonus coefficient (default: 0.01; PPO-9)",
     )
+    parser.add_argument("--rollout-length", type=int, default=512,
+                        help="Decisions per PPO update (default 512; 128 spent ~40%% of a 1h run in blocking updates)")
+    parser.add_argument("--ppo-epochs", type=int, default=4,
+                        help="Max epochs per PPO update (default 4; KL early stop still applies)")
+    parser.add_argument("--minibatch-size", type=int, default=64,
+                        help="PPO minibatch size (default 64)")
     parser.add_argument(
         "--checkpoint-interval",
         type=float,
@@ -722,7 +728,9 @@ def main() -> None:
     config = PPOConfig(
         ACTION_DIM=TOTAL_OPERATORS,
         REWARD_MODE=args.reward_mode,
-        ROLLOUT_LENGTH=128,
+        ROLLOUT_LENGTH=args.rollout_length,
+        PPO_EPOCHS=args.ppo_epochs,
+        MINIBATCH_SIZE=args.minibatch_size,
         ENTROPY_COEF=args.entropy_coef,
         CHECKPOINT_INTERVAL_SECONDS=args.checkpoint_interval,
     )

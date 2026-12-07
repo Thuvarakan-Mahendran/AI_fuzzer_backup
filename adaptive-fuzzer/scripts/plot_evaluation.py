@@ -9,6 +9,9 @@ Generates paper-style comparison charts and summary tables from multiple
   2. Productive Execution Efficiency (`productive_efficiency.svg`)
   3. Throughput & Validated Bugs / Crashes (`bugs_and_throughput.svg`)
   4. Comparative markdown table (`evaluation_report.md`)
+  5. Paper-style Fig. 3 (per-target) and Fig. 4 (overall) coverage figures via
+     plot_paper_figures.py (fig3_coverage_per_target.*, fig4_coverage_overall.*);
+     run plot_paper_figures.py directly for --denominator/--replay-early/--log-time.
 
 Uses `matplotlib` (`Agg` backend) if installed and falls back cleanly to a
 zero-dependency SVG writer so plotting never fails in headless environments.
@@ -19,8 +22,9 @@ from __future__ import annotations
 import argparse
 import csv
 import json
+import math
 import os
-from typing import Any, Dict, List, Tuple
+from typing import Optional, Any, Dict, List, Tuple
 
 
 _PALETTE = ["#1f77b4", "#ff7f0e", "#2ca02c", "#d62728", "#9467bd", "#8c564b"]
@@ -99,15 +103,22 @@ def _write_bar_svg(out_path: str, title: str, ylabel: str, bars: List[Tuple[str,
         f.write("\n".join(lines))
 
 
-def _write_line_svg(out_path: str, title: str, series: List[Tuple[str, List[Tuple[float, float]], str]]) -> None:
+def _write_line_svg(out_path: str, title: str, series: List[Tuple[str, List[Tuple[float, float]], str]],
+                    ylabel: str = "Edges Found", log_x: bool = False, y_max: Optional[float] = None) -> None:
     w, h = 760, 400
     ml, mr, mt, mb = 80, 210, 50, 60
     pw, ph = w - ml - mr, h - mt - mb
     all_x = [x for _, pts, _ in series for x, _ in pts] or [1.0]
     all_y = [y for _, pts, _ in series for _, y in pts] or [1.0]
     min_x, max_x = min(all_x), max(all_x)
-    min_y, max_y = 0.0, max(max(all_y), 1e-6)
-    span_x = max(max_x - min_x, 1.0)
+    min_y, max_y = 0.0, max(y_max if y_max is not None else max(all_y), 1e-6)
+    if log_x:
+        min_x = max(min_x, 1.0)
+        _fx = lambda v: math.log10(max(v, min_x))
+        span_x = max(_fx(max_x) - _fx(min_x), 1e-6)
+    else:
+        _fx = lambda v: v
+        span_x = max(max_x - min_x, 1.0)
 
     lines = [
         f'<svg xmlns="http://www.w3.org/2000/svg" width="{w}" height="{h}">',
@@ -115,14 +126,14 @@ def _write_line_svg(out_path: str, title: str, series: List[Tuple[str, List[Tupl
         f'<text x="{(w-mr+ml)/2:.1f}" y="28" text-anchor="middle" font-family="sans-serif" font-size="16" font-weight="bold">{title}</text>',
         f'<line x1="{ml}" y1="{mt}" x2="{ml}" y2="{mt+ph}" stroke="#333" stroke-width="1.5"/>',
         f'<line x1="{ml}" y1="{mt+ph}" x2="{ml+pw}" y2="{mt+ph}" stroke="#333" stroke-width="1.5"/>',
-        f'<text x="{ml+pw/2:.1f}" y="{h-15}" text-anchor="middle" font-family="sans-serif" font-size="12">Elapsed Time (s)</text>',
-        f'<text x="20" y="{mt+ph/2:.1f}" transform="rotate(-90 20 {mt+ph/2:.1f})" text-anchor="middle" font-family="sans-serif" font-size="12">Edges Found</text>',
+        f'<text x="{ml+pw/2:.1f}" y="{h-15}" text-anchor="middle" font-family="sans-serif" font-size="12">Elapsed Time (s{", log scale" if log_x else ""})</text>',
+        f'<text x="20" y="{mt+ph/2:.1f}" transform="rotate(-90 20 {mt+ph/2:.1f})" text-anchor="middle" font-family="sans-serif" font-size="12">{ylabel}</text>',
     ]
     for idx, (label, pts, color) in enumerate(series):
         if pts:
             coords = []
             for x, y in pts:
-                px = ml + ((x - min_x) / span_x) * pw
+                px = ml + ((_fx(x) - _fx(min_x)) / span_x) * pw
                 py = mt + ph - (y / max_y) * (ph * 0.92)
                 coords.append(f"{px:.1f},{py:.1f}")
             if len(coords) == 1:
@@ -165,6 +176,20 @@ def generate_evaluation_plots(campaign_paths: List[str], out_dir: str) -> Dict[s
             bugs_or_crashes = summary.get("saved_crashes", 0)
         bug_bars.append((lbl, float(bugs_or_crashes or 0), color))
 
+    # Fig. 4 style: coverage relative to edges reachable on the same target, log time axis.
+    reach: Dict[str, float] = {}
+    for summary, timeline in loaded:
+        t = str(summary.get("target"))
+        best = max([float(summary.get("edges_found", 0) or 0)] + [pt["edges_found"] for pt in timeline])
+        reach[t] = max(reach.get(t, 0.0), best)
+    fig4_series: List[Tuple[str, List[Tuple[float, float]], str]] = []
+    for (lbl, pts, color), (summary, _) in zip(cov_series, loaded):
+        denom = max(reach.get(str(summary.get("target")), 0.0), 1.0)
+        fig4_series.append((lbl, [(x, 100.0 * y / denom) for x, y in pts], color))
+    fig4_svg = os.path.join(out_dir, "coverage_fig4.svg")
+    _write_line_svg(fig4_svg, "Temporal Coverage Growth (% of reachable edges)", fig4_series,
+                    ylabel="Coverage (% of reachable edges)", log_x=True, y_max=100.0)
+
     cov_svg = os.path.join(out_dir, "coverage_over_time.svg")
     eff_svg = os.path.join(out_dir, "productive_efficiency.svg")
     eps_svg = os.path.join(out_dir, "throughput_comparison.svg")
@@ -178,8 +203,11 @@ def generate_evaluation_plots(campaign_paths: List[str], out_dir: str) -> Dict[s
     report_md = os.path.join(out_dir, "evaluation_report.md")
     with open(report_md, "w", encoding="utf-8") as f:
         f.write("# Campaign Comparative Evaluation (ENV-4)\n\n")
-        f.write("| Campaign | Target | Mode | Runtime (s) | Edges Found | Coverage % | Exec/s | Mutated Execs | Productive % | Crashes | Validated Bugs |\n")
-        f.write("|---|---|---|---:|---:|---:|---:|---:|---:|---:|---:|\n")
+        f.write("Coverage % = edges found / AFL `total_edges` (every instrumented edge in the binary, "
+                "including code the input cannot reach). Reach. % = edges found / the most edges any listed "
+                "campaign found on the same target (`coverage_fig4.svg`).\n\n")
+        f.write("| Campaign | Target | Mode | Runtime (s) | Edges Found | Coverage % | Reach. % | Exec/s | Mutated Execs | Productive % | Crashes | Validated Bugs |\n")
+        f.write("|---|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|\n")
         for s, _ in loaded:
             prod_pct = (
                 f"{100.0 * s['productive_execution_ratio']:.2f}%"
@@ -190,13 +218,24 @@ def generate_evaluation_plots(campaign_paths: List[str], out_dir: str) -> Dict[s
             f.write(
                 f"| {s.get('campaign_name')} | {s.get('target')} | {s.get('mode')} | "
                 f"{s.get('run_time_sec')} | {s.get('edges_found')}/{s.get('total_edges')} | "
-                f"{s.get('bitmap_coverage_pct', 0.0):.2f}% | {s.get('execs_per_sec', 0.0):.1f} | "
+                f"{s.get('bitmap_coverage_pct', 0.0):.2f}% | "
+                f"{100.0 * float(s.get('edges_found', 0) or 0) / max(reach.get(str(s.get('target')), 0.0), 1.0):.2f}% | "
+                f"{s.get('execs_per_sec', 0.0):.1f} | "
                 f"{s.get('total_mutated_execs', 0)} | {prod_pct} | "
                 f"{s.get('saved_crashes', 0)} | {bugs_str} |\n"
             )
 
+    paper_figs: Dict[str, str] = {}
+    try:
+        from plot_paper_figures import generate_paper_figures
+        paper_figs = generate_paper_figures(campaign_paths, out_dir)
+    except Exception as exc:  # matplotlib/numpy missing or no timeline data
+        print(f"[plot_eval] paper-style Fig. 3/4 skipped: {exc}")
+
     return {
+        **paper_figs,
         "coverage_over_time": cov_svg,
+        "coverage_fig4": fig4_svg,
         "productive_efficiency": eff_svg,
         "throughput_comparison": eps_svg,
         "bugs_and_crashes": bug_svg,

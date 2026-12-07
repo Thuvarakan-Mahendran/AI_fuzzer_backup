@@ -38,6 +38,7 @@ _SHM_VERSION = 1
 
 DEFAULT_LAVA_EXTRA_ARGS: Dict[str, str] = {
     "base64": "-d @@",
+    "base64_argv": "@@",  # options are inside the input (argv_file_harness)
     "md5sum": "-c @@",
     "uniq": "@@",
     "who": "@@",
@@ -65,7 +66,8 @@ def resolve_validated_bugs_path(target_name: str) -> Optional[str]:
     """Resolve default `validated_bugs` oracle file for a LAVA-M target."""
     if not target_name:
         return None
-    cand = os.path.join(_RESEARCH_DIR, "lava_corpus", "LAVA-M", target_name, "validated_bugs")
+    oracle_name = {"base64_argv": "base64"}.get(target_name, target_name)
+    cand = os.path.join(_RESEARCH_DIR, "lava_corpus", "LAVA-M", oracle_name, "validated_bugs")
     return cand if os.path.isfile(cand) else None
 
 

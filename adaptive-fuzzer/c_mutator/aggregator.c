@@ -12,6 +12,7 @@
 
 #include "aggregator.h"
 
+#include <stdlib.h>
 #include <string.h>
 #include <math.h>
 
@@ -66,6 +67,43 @@ void agg_fold_bitmap(const uint8_t *trace_bits, size_t size,
             out_cov[bit_idx >> 3] |= (uint8_t)(1u << (bit_idx & 7u));
         }
     }
+}
+
+/* ---------------------------------------------------------------------------
+ * Dense path-novelty shaping (count-based exploration bonus).
+ *
+ * Coverage rewards vanish once a small target saturates (e.g. base64 -d plateaus
+ * after ~60 s), leaving PPO with all-zero rewards and a policy that decays to
+ * uniform. Each execution's trace is hashed; visiting a rarely-seen path earns
+ * PATH_BONUS / sqrt(visit_count). It is bounded by PATH_BONUS (default 0.1, far
+ * below LAMBDA_NOVELTY), and disabled with PPO_PATH_BONUS=0.
+ * ------------------------------------------------------------------------- */
+#define PATH_TABLE_BITS 16
+static uint16_t g_path_counts[1u << PATH_TABLE_BITS];
+
+static float path_bonus_weight(void)
+{
+    const char *e = getenv("PPO_PATH_BONUS");
+    float w = e ? strtof(e, NULL) : 0.1f;
+    return (w >= 0.0f && w <= 1.0f) ? w : 0.1f;
+}
+
+static float agg_path_novelty_bonus(const uint8_t *trace_bits, size_t size)
+{
+    float w = path_bonus_weight();
+    if (w == 0.0f || !trace_bits || size == 0)
+        return 0.0f;
+    uint64_t h = 1469598103934665603ULL;
+    for (size_t i = 0; i < size; i++) {
+        if (trace_bits[i]) {
+            h ^= (uint64_t)i; h *= 1099511628211ULL;
+            h ^= (uint64_t)trace_bits[i]; h *= 1099511628211ULL;
+        }
+    }
+    uint32_t slot = (uint32_t)((h ^ (h >> 32)) & ((1u << PATH_TABLE_BITS) - 1u));
+    if (g_path_counts[slot] < UINT16_MAX)
+        g_path_counts[slot]++;
+    return w / sqrtf((float)g_path_counts[slot]);
 }
 
 float agg_compute_reward(aggregator_t *agg, const afl_snapshot_t *snap)
@@ -145,6 +183,12 @@ float agg_compute_reward(aggregator_t *agg, const afl_snapshot_t *snap)
     float reward = norm_cov
                    + LAMBDA_CRASH   * i_fault
                    + LAMBDA_NOVELTY * i_novel;
+
+    if (snap && snap->trace_bits) {
+        reward += agg_path_novelty_bonus(
+            snap->trace_bits,
+            snap->bitmap_size < AFL_BITMAP_BYTES ? snap->bitmap_size : AFL_BITMAP_BYTES);
+    }
 
     if (snap && snap->trace_bits) {
         size_t copy_bytes = (snap->bitmap_size < AFL_BITMAP_BYTES)

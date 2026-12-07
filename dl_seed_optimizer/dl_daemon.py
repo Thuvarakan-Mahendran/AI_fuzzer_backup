@@ -22,6 +22,7 @@ import argparse
 from collections import OrderedDict
 import logging
 import os
+import random
 import signal
 import socket
 import sys
@@ -126,6 +127,7 @@ class BackgroundDQNWorker:
         self._last_model_version = trainer.model_version
         self._last_trained_pushed = 0
         self._last_ckpt_mono = time.monotonic()
+        self._last_status_mono = time.monotonic()
         self._versioned_ckpts: List[str] = []
         self.thread = threading.Thread(target=self._worker_loop, daemon=True)
         self.thread.start()
@@ -164,7 +166,11 @@ class BackgroundDQNWorker:
                     len(self.trainer.buffer) >= min_buf
                     and (pushed - self._last_trained_pushed) >= interval
                 ):
-                    metrics = self.trainer.train_step()
+                    metrics = None
+                    for _ in range(max(1, int(getattr(self.trainer.config, "TRAIN_STEPS_PER_TRIGGER", 4)))):
+                        m = self.trainer.train_step()
+                        if m:
+                            metrics = m
                     self._last_trained_pushed += interval
                     if metrics:
                         if self.trainer.model_version > self._last_model_version:
@@ -174,6 +180,14 @@ class BackgroundDQNWorker:
                         self._maybe_save_periodic()
                         time.sleep(0.001)
                         continue
+                now = time.monotonic()
+                if now - self._last_status_mono >= 60.0:
+                    self._last_status_mono = now
+                    logger.info(
+                        "DQN status: buffer=%d/%d (pushed=%d) | gradient_steps=%d | model_version=%d",
+                        len(self.trainer.buffer), min_buf, pushed,
+                        self.trainer.gradient_steps, self.trainer.model_version,
+                    )
                 time.sleep(0.02)
             except Exception as e:
                 logger.error("Error during background DQN update: %s", e)
@@ -313,6 +327,9 @@ class DLDaemon:
         Maps predicted expected yield Q(S) to an energy multiplier in [0.2, 4.0]
         based on running z-score statistics over recent candidate seeds.
         """
+        # An untrained Q-net outputs noise; do not let it modulate mutation energy.
+        if self.trainer.gradient_steps == 0:
+            return 1.0
         with self.ranking_lock:
             if len(self.recent_q_values) < 10:
                 return 1.0
@@ -330,7 +347,11 @@ class DLDaemon:
         # DL-10 & ENV-3 Step 9: Replay buffer curation
         # Store when positive reward or qualifying fault occurred; in 'crash_only'
         # mode, non-crashing bug activations remain evaluation-only events.
-        if (total_reward > 0.0 or round_obj.has_qualifying_fault()) and round_obj.length > 0:
+        keep_negative = (
+            total_reward <= 0.0
+            and random.random() < float(getattr(self.config, "ZERO_REWARD_KEEP_PROB", 0.25))
+        )
+        if (total_reward > 0.0 or round_obj.has_qualifying_fault() or keep_negative) and round_obj.length > 0:
             transition = Transition(
                 seed_id=round_obj.seed_id,
                 trace_tokens=round_obj.tokens,
@@ -476,8 +497,10 @@ class DLDaemon:
                         seed_id, trace_len, q_val, verdict, energy_scale,
                     )
 
-                    # Immediate response
-                    resp = pack_trace_score(q_val, verdict)
+                    # Immediate response. An untrained Q-net is noise: send a constant Q so the
+                    # C-side z-score energy scale stays at 1.0 until training has begun.
+                    wire_q = q_val if self.trainer.gradient_steps > 0 else 0.0
+                    resp = pack_trace_score(wire_q, verdict)
                     conn.send(resp)
 
                 elif msg_type == MSG_DL_REWARD:

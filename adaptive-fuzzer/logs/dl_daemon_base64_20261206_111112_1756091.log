@@ -1,0 +1,21 @@
+/home/captainalan2/.local/lib/python3.10/site-packages/torch/cuda/__init__.py:187: UserWarning: CUDA initialization: Unexpected error from cudaGetDeviceCount(). Did you run some cuda functions before calling NumCudaDevices() that might have already set an error? Error 804: forward compatibility was attempted on non supported HW (Triggered internally at /pytorch/c10/cuda/CUDAFunctions.cpp:119.)
+  return torch._C._cuda_getDeviceCount() > 0
+[dl_daemon 11:11:17] INFO: DQNTrainer initialized on cpu | lr=0.0010 | γ=0.950 | buffer_cap=50000 | batch=32 | target_sync=1000
+[dl_daemon 11:11:17] INFO: SeedQNetwork warmed up.
+[dl_daemon 11:11:17] INFO: Asynchronous DQN live training enabled.
+[dl_daemon 11:11:17] INFO: IPCServer listening on /tmp/afl_dl_bridge_20261206_111112_1756091.sock
+[dl_daemon 11:11:17] INFO: DLDaemon listening on /tmp/afl_dl_bridge_20261206_111112_1756091.sock
+[dl_daemon 11:11:17] INFO: AFL++ instance connected to DL bridge.
+[dl_daemon 11:12:17] INFO: DQN status: buffer=45/64 (pushed=45) | gradient_steps=0 | model_version=0
+[dl_daemon 11:13:17] INFO: DQN status: buffer=63/64 (pushed=63) | gradient_steps=0 | model_version=0
+[dl_daemon 11:14:17] INFO: DQN status: buffer=72/64 (pushed=72) | gradient_steps=72 | model_version=0
+[dl_daemon 11:15:17] INFO: DQN status: buffer=86/64 (pushed=86) | gradient_steps=84 | model_version=0
+[dl_daemon 11:15:36] INFO: step=100 | loss=1.803615 | q_mean=0.1329 | model_ver=0 | buffer=100 | ε=0.1000
+[dl_daemon 11:16:17] INFO: DQN status: buffer=127/64 (pushed=127) | gradient_steps=124 | model_version=0
+[dl_daemon 11:16:17] INFO: Client session ended. Handled 635 trace queries, 64 rewards.
+[dl_daemon 11:16:17] INFO: Checkpoint saved to /tmp/claude-1000/s/844189763867/scratchpad/c_adaptive2/checkpoints/dl_latest.pt (step=128)
+[dl_daemon 11:16:18] INFO: Checkpoint saved to /tmp/claude-1000/s/844189763867/scratchpad/c_adaptive2/checkpoints/dl_step_000128.pt (step=128)
+[dl_daemon 11:16:18] INFO: Caught signal 15; requesting orderly shutdown...
+[dl_daemon 11:16:18] INFO: Checkpoint saved to /tmp/claude-1000/s/844189763867/scratchpad/c_adaptive2/checkpoints/dl_final.pt (step=128)
+[dl_daemon 11:16:18] INFO: IPCServer closed.
+[dl_daemon 11:16:18] INFO: DLDaemon stopped cleanly.

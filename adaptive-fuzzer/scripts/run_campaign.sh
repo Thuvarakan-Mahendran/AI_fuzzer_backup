@@ -16,7 +16,7 @@
 #   ./scripts/run_campaign.sh [options] [<target> [duration_sec] [out_dir]]
 #
 # Options:
-#   --target TARGET                    base64|md5sum|uniq|who|modbus|uart
+#   --target TARGET                    base64|base64_argv|md5sum|uniq|who|modbus|uart
 #   --duration SECONDS                 Campaign timeout for afl-fuzz -V (default: 43200)
 #   --out-dir PATH                     Campaign output directory
 #   --mode MODE                        adaptive|random|stock_afl (default: adaptive)
@@ -142,6 +142,7 @@ DL_SOCK="/tmp/afl_dl_bridge_${RUN_ID}.sock"
 LAVA_SHM_FILE="/dev/shm/lava_bug_${TARGET}_${RUN_ID}.shm"
 
 IS_LAVA=0
+LAVA_NAME=""
 case "$TARGET" in
     base64)
         BINARY="${PROJECT_DIR}/build/native/fuzzer_base64"
@@ -149,6 +150,16 @@ case "$TARGET" in
         EXTRA_ARGS="-d @@"
         DEFAULT_MAX_SIZE=1048576
         IS_LAVA=1
+        ;;
+    base64_argv)
+        # Command-line + file fuzzing harness (targets/lava_m/argv_file_harness.c):
+        # input = "arg1\0arg2\0\0<file bytes>"; no "\0\0" => standard "-d <file>".
+        BINARY="${PROJECT_DIR}/build/native/fuzzer_base64_argv"
+        CORPUS="${PROJECT_DIR}/corpus/lava_base64_argv"
+        EXTRA_ARGS="@@"
+        DEFAULT_MAX_SIZE=1048576
+        IS_LAVA=1
+        LAVA_NAME="base64"
         ;;
     md5sum)
         BINARY="${PROJECT_DIR}/build/native/fuzzer_md5sum"
@@ -192,7 +203,7 @@ case "$TARGET" in
         DEFAULT_MAX_SIZE=640
         ;;
     *)
-        echo "[ERROR] Unknown target '$TARGET' (supported: base64, md5sum, uniq, who, modbus, uart)" >&2
+        echo "[ERROR] Unknown target '$TARGET' (supported: base64, base64_argv, md5sum, uniq, who, modbus, uart)" >&2
         exit 1
         ;;
 esac
@@ -332,7 +343,7 @@ fi
 
 VALIDATED_BUGS_PATH=""
 if [[ "$IS_LAVA" == "1" ]]; then
-    VALIDATED_BUGS_PATH="${RESEARCH_DIR}/lava_corpus/LAVA-M/${TARGET}/validated_bugs"
+    VALIDATED_BUGS_PATH="${RESEARCH_DIR}/lava_corpus/LAVA-M/${LAVA_NAME:-$TARGET}/validated_bugs"
     if [[ -f "$VALIDATED_BUGS_PATH" ]]; then
         export LAVA_VALIDATED_BUGS_FILE="$VALIDATED_BUGS_PATH"
     fi
@@ -460,6 +471,16 @@ if [[ "$RUN_EVAL" == "1" ]]; then
         --out-dir "$OUT_DIR" \
         --target "$TARGET" \
         --binary "$BINARY" || echo "[WARN] evaluate_campaign.py reported an error." >&2
+
+    # Fig. 5-style PPO training curve (adaptive mode only: needs the PPO epoch log)
+    PPO_EPOCH_CSV="${METRICS_DIR}/ppo_epoch_metrics.csv"
+    if [[ "$MODE" == "adaptive" && -s "$PPO_EPOCH_CSV" ]]; then
+        echo "[EVAL] Plotting PPO training curve (Fig. 5)..."
+        "$PYTHON_BIN" "${RESEARCH_DIR}/ppo_scheduler/plot_metrics.py" \
+            --epoch-csv "$PPO_EPOCH_CSV" \
+            --output "${OUT_DIR}/evaluation/fig5_ppo_training.png" \
+            || echo "[WARN] plot_metrics.py reported an error." >&2
+    fi
 fi
 
 echo "============================================================================="

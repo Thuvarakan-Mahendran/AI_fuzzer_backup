@@ -83,10 +83,19 @@ class DLConfig:
     """Number of gradient updates between hard target-network copies.
     Hard copy (not Polyak averaging). Implementation choice (spec §28)."""
 
-    MIN_BUFFER_SIZE: int = 128
+    MIN_BUFFER_SIZE: int = 64
     """Minimum replay buffer occupancy before training begins.
     Sized for seed-round transitions (DL-7/DL-10 pushes once per productive
     seed round, still >= 4 * BATCH_SIZE)."""
+
+    ZERO_REWARD_KEEP_PROB: float = 0.25
+    """Probability of storing a zero-reward seed round in the replay buffer.
+    Without negatives the buffer only holds productive rounds (a handful per hour on
+    small targets), never reaches MIN_BUFFER_SIZE, and the Q-net never trains or
+    learns to rank unproductive seeds low."""
+
+    TRAIN_STEPS_PER_TRIGGER: int = 4
+    """Gradient steps run each time TRAIN_INTERVAL new transitions have been pushed."""
 
     TRAIN_INTERVAL: int = 4
     """Run one gradient step per N newly pushed transitions in BackgroundDQNWorker."""

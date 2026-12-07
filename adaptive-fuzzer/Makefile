@@ -268,6 +268,25 @@ $(FUZZER_BASE64): $(LAVA_BASE)/base64/coreutils-8.24-lava-safe/src/base64.c $(LA
 	cp $(LAVA_BASE)/base64/coreutils-8.24-lava-safe/src/base64 $@
 	@echo "[LAVA-M] Staged $@"
 
+# ---- base64 command-line + file fuzzing variant ------------------------------
+# Reuses the instrumented base64.o (main renamed to lava_real_main) and links it
+# behind targets/lava_m/argv_file_harness.c, which is compiled WITHOUT AFL
+# instrumentation so only base64/gnulib edges are measured.
+# Input format: "arg1\0arg2\0\0<file bytes>"; no "\0\0" => standard "-d <file>".
+FUZZER_BASE64_ARGV := $(BUILD_NATIVE)/fuzzer_base64_argv
+B64_DIR := $(LAVA_BASE)/base64/coreutils-8.24-lava-safe
+
+.PHONY: lava_base64_argv
+lava_base64_argv: $(FUZZER_BASE64_ARGV)
+
+$(FUZZER_BASE64_ARGV): $(FUZZER_BASE64) targets/lava_m/argv_file_harness.c
+	@mkdir -p build/argv
+	objcopy --redefine-sym main=lava_real_main $(B64_DIR)/src/base64.o build/argv/base64_nomain.o
+	$(LAVA_REAL_CC) -O2 -c targets/lava_m/argv_file_harness.c -o build/argv/argv_file_harness.o
+	AFL_CC=$(LAVA_REAL_CC) $(LAVA_WRAPPER) -o $@ build/argv/argv_file_harness.o build/argv/base64_nomain.o \
+	  $(B64_DIR)/src/libver.a $(B64_DIR)/lib/libcoreutils.a $(B64_DIR)/lib/libcoreutils.a
+	@echo "[LAVA-M] Staged $@"
+
 # ---- md5sum -----------------------------------------------------------------
 lava_md5sum: $(FUZZER_MD5SUM)
 

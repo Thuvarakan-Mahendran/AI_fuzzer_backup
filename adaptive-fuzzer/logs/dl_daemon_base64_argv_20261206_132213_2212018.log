@@ -1,0 +1,37 @@
+/home/captainalan2/.local/lib/python3.10/site-packages/torch/cuda/__init__.py:187: UserWarning: CUDA initialization: Unexpected error from cudaGetDeviceCount(). Did you run some cuda functions before calling NumCudaDevices() that might have already set an error? Error 804: forward compatibility was attempted on non supported HW (Triggered internally at /pytorch/c10/cuda/CUDAFunctions.cpp:119.)
+  return torch._C._cuda_getDeviceCount() > 0
+[dl_daemon 13:22:19] INFO: DQNTrainer initialized on cpu | lr=0.0010 | γ=0.950 | buffer_cap=50000 | batch=32 | target_sync=1000
+[dl_daemon 13:22:19] INFO: SeedQNetwork warmed up.
+[dl_daemon 13:22:19] INFO: Asynchronous DQN live training enabled.
+[dl_daemon 13:22:19] INFO: IPCServer listening on /tmp/afl_dl_bridge_20261206_132213_2212018.sock
+[dl_daemon 13:22:19] INFO: DLDaemon listening on /tmp/afl_dl_bridge_20261206_132213_2212018.sock
+[dl_daemon 13:22:20] INFO: AFL++ instance connected to DL bridge.
+[dl_daemon 13:23:19] INFO: DQN status: buffer=68/64 (pushed=68) | gradient_steps=68 | model_version=0
+[dl_daemon 13:23:55] INFO: step=100 | loss=2.231641 | q_mean=2.3802 | model_ver=0 | buffer=100 | ε=0.1000
+[dl_daemon 13:24:22] INFO: DQN status: buffer=197/64 (pushed=197) | gradient_steps=196 | model_version=0
+[dl_daemon 13:24:26] INFO: step=200 | loss=3.314224 | q_mean=1.3090 | model_ver=0 | buffer=200 | ε=0.1000
+[dl_daemon 13:25:23] INFO: DQN status: buffer=286/64 (pushed=286) | gradient_steps=284 | model_version=0
+[dl_daemon 13:25:25] INFO: step=300 | loss=7.321841 | q_mean=0.6425 | model_ver=0 | buffer=303 | ε=0.1000
+[dl_daemon 13:26:23] INFO: DQN status: buffer=348/64 (pushed=348) | gradient_steps=348 | model_version=0
+[dl_daemon 13:27:20] INFO: Checkpoint saved to /home/captainalan2/Research (copy)/adaptive-fuzzer/fuzzing_out/argv15_adaptive_20261206_1322/checkpoints/dl_latest.pt (step=376)
+[dl_daemon 13:27:20] INFO: Checkpoint saved to /home/captainalan2/Research (copy)/adaptive-fuzzer/fuzzing_out/argv15_adaptive_20261206_1322/checkpoints/dl_step_000376.pt (step=376)
+[dl_daemon 13:27:23] INFO: DQN status: buffer=376/64 (pushed=376) | gradient_steps=376 | model_version=0
+[dl_daemon 13:28:11] INFO: step=400 | loss=0.613951 | q_mean=0.6118 | model_ver=0 | buffer=400 | ε=0.1000
+[dl_daemon 13:28:23] INFO: DQN status: buffer=405/64 (pushed=405) | gradient_steps=404 | model_version=0
+[dl_daemon 13:29:23] INFO: DQN status: buffer=437/64 (pushed=437) | gradient_steps=436 | model_version=0
+[dl_daemon 13:30:23] INFO: DQN status: buffer=464/64 (pushed=464) | gradient_steps=464 | model_version=0
+[dl_daemon 13:31:18] INFO: step=500 | loss=1.879966 | q_mean=0.4948 | model_ver=0 | buffer=501 | ε=0.1000
+[dl_daemon 13:31:23] INFO: DQN status: buffer=504/64 (pushed=504) | gradient_steps=504 | model_version=0
+[dl_daemon 13:32:23] INFO: DQN status: buffer=523/64 (pushed=523) | gradient_steps=520 | model_version=0
+[dl_daemon 13:32:35] INFO: Checkpoint saved to /home/captainalan2/Research (copy)/adaptive-fuzzer/fuzzing_out/argv15_adaptive_20261206_1322/checkpoints/dl_latest.pt (step=524)
+[dl_daemon 13:32:35] INFO: Checkpoint saved to /home/captainalan2/Research (copy)/adaptive-fuzzer/fuzzing_out/argv15_adaptive_20261206_1322/checkpoints/dl_step_000524.pt (step=524)
+[dl_daemon 13:33:23] INFO: DQN status: buffer=559/64 (pushed=559) | gradient_steps=556 | model_version=0
+[dl_daemon 13:34:23] INFO: DQN status: buffer=578/64 (pushed=578) | gradient_steps=576 | model_version=0
+[dl_daemon 13:35:14] INFO: step=600 | loss=0.582789 | q_mean=0.3136 | model_ver=0 | buffer=600 | ε=0.1000
+[dl_daemon 13:35:23] INFO: DQN status: buffer=611/64 (pushed=611) | gradient_steps=608 | model_version=0
+[dl_daemon 13:36:23] INFO: DQN status: buffer=630/64 (pushed=630) | gradient_steps=628 | model_version=0
+[dl_daemon 13:37:20] INFO: Client session ended. Handled 2137 trace queries, 388 rewards.
+[dl_daemon 13:37:21] INFO: Caught signal 15; requesting orderly shutdown...
+[dl_daemon 13:37:21] INFO: Checkpoint saved to /home/captainalan2/Research (copy)/adaptive-fuzzer/fuzzing_out/argv15_adaptive_20261206_1322/checkpoints/dl_final.pt (step=648)
+[dl_daemon 13:37:21] INFO: IPCServer closed.
+[dl_daemon 13:37:21] INFO: DLDaemon stopped cleanly.

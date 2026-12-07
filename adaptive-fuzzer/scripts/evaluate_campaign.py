@@ -217,7 +217,7 @@ def evaluate_campaign(
 
     lava_summary: Optional[Dict[str, Any]] = None
     pre_harvest = os.path.join(abs_out, "lava_harvest_summary.json")
-    if replay_lava and target in ("base64", "md5sum", "uniq", "who"):
+    if replay_lava and target in ("base64", "base64_argv", "md5sum", "uniq", "who"):
         lava_summary = harvest_campaign(
             out_dir=abs_out,
             binary=binary or None,

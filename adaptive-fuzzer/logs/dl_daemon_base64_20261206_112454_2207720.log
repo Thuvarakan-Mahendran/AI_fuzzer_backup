@@ -1,0 +1,113 @@
+/home/captainalan2/.local/lib/python3.10/site-packages/torch/cuda/__init__.py:187: UserWarning: CUDA initialization: Unexpected error from cudaGetDeviceCount(). Did you run some cuda functions before calling NumCudaDevices() that might have already set an error? Error 804: forward compatibility was attempted on non supported HW (Triggered internally at /pytorch/c10/cuda/CUDAFunctions.cpp:119.)
+  return torch._C._cuda_getDeviceCount() > 0
+[dl_daemon 11:24:58] INFO: DQNTrainer initialized on cpu | lr=0.0010 | γ=0.950 | buffer_cap=50000 | batch=32 | target_sync=1000
+[dl_daemon 11:24:58] INFO: SeedQNetwork warmed up.
+[dl_daemon 11:24:58] INFO: Asynchronous DQN live training enabled.
+[dl_daemon 11:24:58] INFO: IPCServer listening on /tmp/afl_dl_bridge_20261206_112454_2207720.sock
+[dl_daemon 11:24:58] INFO: DLDaemon listening on /tmp/afl_dl_bridge_20261206_112454_2207720.sock
+[dl_daemon 11:24:58] INFO: AFL++ instance connected to DL bridge.
+[dl_daemon 11:25:58] INFO: DQN status: buffer=55/64 (pushed=55) | gradient_steps=0 | model_version=0
+[dl_daemon 11:26:58] INFO: DQN status: buffer=75/64 (pushed=75) | gradient_steps=72 | model_version=0
+[dl_daemon 11:27:50] INFO: step=100 | loss=1.199966 | q_mean=0.1470 | model_ver=0 | buffer=100 | ε=0.1000
+[dl_daemon 11:27:58] INFO: DQN status: buffer=112/64 (pushed=112) | gradient_steps=112 | model_version=0
+[dl_daemon 11:28:58] INFO: DQN status: buffer=151/64 (pushed=151) | gradient_steps=148 | model_version=0
+[dl_daemon 11:29:58] INFO: DQN status: buffer=174/64 (pushed=174) | gradient_steps=172 | model_version=0
+[dl_daemon 11:30:00] INFO: Checkpoint saved to /home/captainalan2/Research (copy)/adaptive-fuzzer/fuzzing_out/campaign_base64_adaptive_1h_rerun_20261206/checkpoints/dl_latest.pt (step=176)
+[dl_daemon 11:30:00] INFO: Checkpoint saved to /home/captainalan2/Research (copy)/adaptive-fuzzer/fuzzing_out/campaign_base64_adaptive_1h_rerun_20261206/checkpoints/dl_step_000176.pt (step=176)
+[dl_daemon 11:30:23] INFO: step=200 | loss=7.104527 | q_mean=0.1010 | model_ver=0 | buffer=200 | ε=0.1000
+[dl_daemon 11:30:58] INFO: DQN status: buffer=211/64 (pushed=211) | gradient_steps=208 | model_version=0
+[dl_daemon 11:31:58] INFO: DQN status: buffer=246/64 (pushed=246) | gradient_steps=244 | model_version=0
+[dl_daemon 11:32:58] INFO: DQN status: buffer=278/64 (pushed=278) | gradient_steps=276 | model_version=0
+[dl_daemon 11:33:53] INFO: step=300 | loss=0.002339 | q_mean=0.0684 | model_ver=0 | buffer=300 | ε=0.1000
+[dl_daemon 11:33:58] INFO: DQN status: buffer=302/64 (pushed=302) | gradient_steps=300 | model_version=0
+[dl_daemon 11:34:58] INFO: DQN status: buffer=332/64 (pushed=332) | gradient_steps=332 | model_version=0
+[dl_daemon 11:35:10] INFO: Checkpoint saved to /home/captainalan2/Research (copy)/adaptive-fuzzer/fuzzing_out/campaign_base64_adaptive_1h_rerun_20261206/checkpoints/dl_latest.pt (step=336)
+[dl_daemon 11:35:10] INFO: Checkpoint saved to /home/captainalan2/Research (copy)/adaptive-fuzzer/fuzzing_out/campaign_base64_adaptive_1h_rerun_20261206/checkpoints/dl_step_000336.pt (step=336)
+[dl_daemon 11:35:58] INFO: DQN status: buffer=377/64 (pushed=377) | gradient_steps=376 | model_version=0
+[dl_daemon 11:36:51] INFO: step=400 | loss=0.123102 | q_mean=0.0468 | model_ver=0 | buffer=400 | ε=0.1000
+[dl_daemon 11:36:58] INFO: DQN status: buffer=401/64 (pushed=401) | gradient_steps=400 | model_version=0
+[dl_daemon 11:37:58] INFO: DQN status: buffer=423/64 (pushed=423) | gradient_steps=420 | model_version=0
+[dl_daemon 11:38:58] INFO: DQN status: buffer=452/64 (pushed=452) | gradient_steps=452 | model_version=0
+[dl_daemon 11:39:58] INFO: DQN status: buffer=477/64 (pushed=477) | gradient_steps=476 | model_version=0
+[dl_daemon 11:40:17] INFO: Checkpoint saved to /home/captainalan2/Research (copy)/adaptive-fuzzer/fuzzing_out/campaign_base64_adaptive_1h_rerun_20261206/checkpoints/dl_latest.pt (step=480)
+[dl_daemon 11:40:17] INFO: Checkpoint saved to /home/captainalan2/Research (copy)/adaptive-fuzzer/fuzzing_out/campaign_base64_adaptive_1h_rerun_20261206/checkpoints/dl_step_000480.pt (step=480)
+[dl_daemon 11:40:31] INFO: step=500 | loss=7.027979 | q_mean=0.0291 | model_ver=0 | buffer=500 | ε=0.1000
+[dl_daemon 11:40:58] INFO: DQN status: buffer=515/64 (pushed=515) | gradient_steps=512 | model_version=0
+[dl_daemon 11:41:59] INFO: DQN status: buffer=551/64 (pushed=551) | gradient_steps=548 | model_version=0
+[dl_daemon 11:42:59] INFO: DQN status: buffer=567/64 (pushed=567) | gradient_steps=564 | model_version=0
+[dl_daemon 11:43:54] INFO: step=600 | loss=0.000497 | q_mean=0.0315 | model_ver=0 | buffer=600 | ε=0.1000
+[dl_daemon 11:43:59] INFO: DQN status: buffer=600/64 (pushed=600) | gradient_steps=600 | model_version=0
+[dl_daemon 11:44:59] INFO: DQN status: buffer=630/64 (pushed=630) | gradient_steps=628 | model_version=0
+[dl_daemon 11:45:25] INFO: Checkpoint saved to /home/captainalan2/Research (copy)/adaptive-fuzzer/fuzzing_out/campaign_base64_adaptive_1h_rerun_20261206/checkpoints/dl_latest.pt (step=644)
+[dl_daemon 11:45:25] INFO: Checkpoint saved to /home/captainalan2/Research (copy)/adaptive-fuzzer/fuzzing_out/campaign_base64_adaptive_1h_rerun_20261206/checkpoints/dl_step_000644.pt (step=644)
+[dl_daemon 11:45:59] INFO: DQN status: buffer=658/64 (pushed=658) | gradient_steps=656 | model_version=0
+[dl_daemon 11:46:49] INFO: step=700 | loss=0.092592 | q_mean=0.0222 | model_ver=0 | buffer=700 | ε=0.1000
+[dl_daemon 11:46:59] INFO: DQN status: buffer=706/64 (pushed=706) | gradient_steps=704 | model_version=0
+[dl_daemon 11:47:59] INFO: DQN status: buffer=742/64 (pushed=742) | gradient_steps=740 | model_version=0
+[dl_daemon 11:48:59] INFO: DQN status: buffer=767/64 (pushed=767) | gradient_steps=764 | model_version=0
+[dl_daemon 11:49:59] INFO: DQN status: buffer=797/64 (pushed=797) | gradient_steps=796 | model_version=0
+[dl_daemon 11:50:15] INFO: step=800 | loss=0.000570 | q_mean=0.0338 | model_ver=0 | buffer=800 | ε=0.1000
+[dl_daemon 11:50:27] INFO: Checkpoint saved to /home/captainalan2/Research (copy)/adaptive-fuzzer/fuzzing_out/campaign_base64_adaptive_1h_rerun_20261206/checkpoints/dl_latest.pt (step=804)
+[dl_daemon 11:50:27] INFO: Checkpoint saved to /home/captainalan2/Research (copy)/adaptive-fuzzer/fuzzing_out/campaign_base64_adaptive_1h_rerun_20261206/checkpoints/dl_step_000804.pt (step=804)
+[dl_daemon 11:50:59] INFO: DQN status: buffer=816/64 (pushed=816) | gradient_steps=816 | model_version=0
+[dl_daemon 11:51:59] INFO: DQN status: buffer=865/64 (pushed=865) | gradient_steps=864 | model_version=0
+[dl_daemon 11:52:59] INFO: DQN status: buffer=881/64 (pushed=881) | gradient_steps=880 | model_version=0
+[dl_daemon 11:53:59] INFO: DQN status: buffer=888/64 (pushed=888) | gradient_steps=888 | model_version=0
+[dl_daemon 11:54:31] INFO: step=900 | loss=0.000148 | q_mean=0.0172 | model_ver=0 | buffer=900 | ε=0.1000
+[dl_daemon 11:54:59] INFO: DQN status: buffer=919/64 (pushed=919) | gradient_steps=916 | model_version=0
+[dl_daemon 11:55:40] INFO: Checkpoint saved to /home/captainalan2/Research (copy)/adaptive-fuzzer/fuzzing_out/campaign_base64_adaptive_1h_rerun_20261206/checkpoints/dl_latest.pt (step=932)
+[dl_daemon 11:55:40] INFO: Checkpoint saved to /home/captainalan2/Research (copy)/adaptive-fuzzer/fuzzing_out/campaign_base64_adaptive_1h_rerun_20261206/checkpoints/dl_step_000932.pt (step=932)
+[dl_daemon 11:55:59] INFO: DQN status: buffer=936/64 (pushed=936) | gradient_steps=936 | model_version=0
+[dl_daemon 11:56:59] INFO: DQN status: buffer=972/64 (pushed=972) | gradient_steps=972 | model_version=0
+[dl_daemon 11:57:59] INFO: DQN status: buffer=995/64 (pushed=995) | gradient_steps=992 | model_version=0
+[dl_daemon 11:58:03] INFO: Target network synced at gradient_step=1000 (model_version=1)
+[dl_daemon 11:58:03] INFO: step=1000 | loss=0.000340 | q_mean=0.0261 | model_ver=1 | buffer=1001 | ε=0.1000
+[dl_daemon 11:58:59] INFO: DQN status: buffer=1027/64 (pushed=1027) | gradient_steps=1024 | model_version=1
+[dl_daemon 11:59:59] INFO: DQN status: buffer=1055/64 (pushed=1055) | gradient_steps=1052 | model_version=1
+[dl_daemon 12:00:44] INFO: Checkpoint saved to /home/captainalan2/Research (copy)/adaptive-fuzzer/fuzzing_out/campaign_base64_adaptive_1h_rerun_20261206/checkpoints/dl_latest.pt (step=1072)
+[dl_daemon 12:00:44] INFO: Checkpoint saved to /home/captainalan2/Research (copy)/adaptive-fuzzer/fuzzing_out/campaign_base64_adaptive_1h_rerun_20261206/checkpoints/dl_step_001072.pt (step=1072)
+[dl_daemon 12:00:59] INFO: DQN status: buffer=1084/64 (pushed=1084) | gradient_steps=1084 | model_version=1
+[dl_daemon 12:01:59] INFO: DQN status: buffer=1096/64 (pushed=1096) | gradient_steps=1096 | model_version=1
+[dl_daemon 12:02:10] INFO: step=1100 | loss=0.000224 | q_mean=0.0212 | model_ver=1 | buffer=1100 | ε=0.1000
+[dl_daemon 12:02:59] INFO: DQN status: buffer=1125/64 (pushed=1125) | gradient_steps=1124 | model_version=1
+[dl_daemon 12:03:59] INFO: DQN status: buffer=1141/64 (pushed=1141) | gradient_steps=1140 | model_version=1
+[dl_daemon 12:04:59] INFO: DQN status: buffer=1165/64 (pushed=1165) | gradient_steps=1164 | model_version=1
+[dl_daemon 12:05:59] INFO: DQN status: buffer=1195/64 (pushed=1195) | gradient_steps=1192 | model_version=1
+[dl_daemon 12:06:03] INFO: Checkpoint saved to /home/captainalan2/Research (copy)/adaptive-fuzzer/fuzzing_out/campaign_base64_adaptive_1h_rerun_20261206/checkpoints/dl_latest.pt (step=1196)
+[dl_daemon 12:06:03] INFO: Checkpoint saved to /home/captainalan2/Research (copy)/adaptive-fuzzer/fuzzing_out/campaign_base64_adaptive_1h_rerun_20261206/checkpoints/dl_step_001196.pt (step=1196)
+[dl_daemon 12:06:20] INFO: step=1200 | loss=0.046495 | q_mean=0.0162 | model_ver=1 | buffer=1200 | ε=0.1000
+[dl_daemon 12:06:59] INFO: DQN status: buffer=1221/64 (pushed=1221) | gradient_steps=1220 | model_version=1
+[dl_daemon 12:07:59] INFO: DQN status: buffer=1242/64 (pushed=1242) | gradient_steps=1240 | model_version=1
+[dl_daemon 12:08:59] INFO: DQN status: buffer=1280/64 (pushed=1280) | gradient_steps=1280 | model_version=1
+[dl_daemon 12:09:53] INFO: step=1300 | loss=0.000588 | q_mean=0.0343 | model_ver=1 | buffer=1300 | ε=0.1000
+[dl_daemon 12:09:59] INFO: DQN status: buffer=1302/64 (pushed=1302) | gradient_steps=1300 | model_version=1
+[dl_daemon 12:10:59] INFO: DQN status: buffer=1338/64 (pushed=1338) | gradient_steps=1336 | model_version=1
+[dl_daemon 12:11:05] INFO: Checkpoint saved to /home/captainalan2/Research (copy)/adaptive-fuzzer/fuzzing_out/campaign_base64_adaptive_1h_rerun_20261206/checkpoints/dl_latest.pt (step=1340)
+[dl_daemon 12:11:05] INFO: Checkpoint saved to /home/captainalan2/Research (copy)/adaptive-fuzzer/fuzzing_out/campaign_base64_adaptive_1h_rerun_20261206/checkpoints/dl_step_001340.pt (step=1340)
+[dl_daemon 12:11:59] INFO: DQN status: buffer=1379/64 (pushed=1379) | gradient_steps=1376 | model_version=1
+[dl_daemon 12:12:59] INFO: DQN status: buffer=1388/64 (pushed=1388) | gradient_steps=1388 | model_version=1
+[dl_daemon 12:13:38] INFO: step=1400 | loss=0.000001 | q_mean=0.0014 | model_ver=1 | buffer=1400 | ε=0.1000
+[dl_daemon 12:13:59] INFO: DQN status: buffer=1413/64 (pushed=1413) | gradient_steps=1412 | model_version=1
+[dl_daemon 12:14:59] INFO: DQN status: buffer=1446/64 (pushed=1446) | gradient_steps=1444 | model_version=1
+[dl_daemon 12:15:59] INFO: DQN status: buffer=1468/64 (pushed=1468) | gradient_steps=1468 | model_version=1
+[dl_daemon 12:16:06] INFO: Checkpoint saved to /home/captainalan2/Research (copy)/adaptive-fuzzer/fuzzing_out/campaign_base64_adaptive_1h_rerun_20261206/checkpoints/dl_latest.pt (step=1472)
+[dl_daemon 12:16:06] INFO: Checkpoint saved to /home/captainalan2/Research (copy)/adaptive-fuzzer/fuzzing_out/campaign_base64_adaptive_1h_rerun_20261206/checkpoints/dl_step_001472.pt (step=1472)
+[dl_daemon 12:16:59] INFO: step=1500 | loss=0.000017 | q_mean=0.0059 | model_ver=1 | buffer=1500 | ε=0.1000
+[dl_daemon 12:16:59] INFO: DQN status: buffer=1502/64 (pushed=1502) | gradient_steps=1500 | model_version=1
+[dl_daemon 12:17:59] INFO: DQN status: buffer=1526/64 (pushed=1526) | gradient_steps=1524 | model_version=1
+[dl_daemon 12:18:59] INFO: DQN status: buffer=1560/64 (pushed=1560) | gradient_steps=1560 | model_version=1
+[dl_daemon 12:19:59] INFO: DQN status: buffer=1591/64 (pushed=1591) | gradient_steps=1588 | model_version=1
+[dl_daemon 12:20:23] INFO: step=1600 | loss=0.000013 | q_mean=0.0050 | model_ver=1 | buffer=1600 | ε=0.1000
+[dl_daemon 12:20:59] INFO: DQN status: buffer=1622/64 (pushed=1622) | gradient_steps=1620 | model_version=1
+[dl_daemon 12:21:06] INFO: Checkpoint saved to /home/captainalan2/Research (copy)/adaptive-fuzzer/fuzzing_out/campaign_base64_adaptive_1h_rerun_20261206/checkpoints/dl_latest.pt (step=1624)
+[dl_daemon 12:21:06] INFO: Checkpoint saved to /home/captainalan2/Research (copy)/adaptive-fuzzer/fuzzing_out/campaign_base64_adaptive_1h_rerun_20261206/checkpoints/dl_step_001624.pt (step=1624)
+[dl_daemon 12:21:59] INFO: DQN status: buffer=1650/64 (pushed=1650) | gradient_steps=1648 | model_version=1
+[dl_daemon 12:22:59] INFO: DQN status: buffer=1685/64 (pushed=1685) | gradient_steps=1684 | model_version=1
+[dl_daemon 12:23:43] INFO: step=1700 | loss=0.000012 | q_mean=0.0049 | model_ver=1 | buffer=1700 | ε=0.1000
+[dl_daemon 12:23:59] INFO: DQN status: buffer=1712/64 (pushed=1712) | gradient_steps=1712 | model_version=1
+[dl_daemon 12:24:58] INFO: Client session ended. Handled 9303 trace queries, 57 rewards.
+[dl_daemon 12:24:59] INFO: DQN status: buffer=1724/64 (pushed=1724) | gradient_steps=1724 | model_version=1
+[dl_daemon 12:25:00] INFO: Caught signal 15; requesting orderly shutdown...
+[dl_daemon 12:25:00] INFO: Checkpoint saved to /home/captainalan2/Research (copy)/adaptive-fuzzer/fuzzing_out/campaign_base64_adaptive_1h_rerun_20261206/checkpoints/dl_final.pt (step=1724)
+[dl_daemon 12:25:00] INFO: IPCServer closed.
+[dl_daemon 12:25:00] INFO: DLDaemon stopped cleanly.

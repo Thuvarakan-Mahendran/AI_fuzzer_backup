@@ -133,6 +133,12 @@ class TestDLDaemonCore:
         # When fewer than 10 samples, returns default 1.0
         assert fast_daemon.compute_energy_scale(5.0) == 1.0
 
+        # Untrained network (gradient_steps == 0) must never modulate energy
+        for val in [8.0, 9.0, 10.0, 11.0, 12.0, 8.0, 9.0, 10.0, 11.0, 12.0]:
+            fast_daemon.should_accept(val)
+        assert fast_daemon.compute_energy_scale(20.0) == 1.0
+        fast_daemon.trainer.gradient_steps = 1
+
         # Populate recent_q_values: mean=10.0, std > 0
         for val in [8.0, 9.0, 10.0, 11.0, 12.0, 8.0, 9.0, 10.0, 11.0, 12.0]:
             fast_daemon.should_accept(val)
@@ -379,6 +385,7 @@ class TestDLDaemonIPC:
             MIN_BUFFER_SIZE=4,
             BATCH_SIZE=2,
             TRAIN_INTERVAL=4,
+            TRAIN_STEPS_PER_TRIGGER=1,
             DEVICE="cpu",
         )
         trainer = DQNTrainer(cfg)
